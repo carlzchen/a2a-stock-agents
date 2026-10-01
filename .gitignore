@@ -1,0 +1,16 @@
+# 环境与密钥
+.env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地数据
+history.db
+*.db
+*.log
+
+# 系统
+.DS_Store

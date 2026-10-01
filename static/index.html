@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>A2A 多智能体看盘台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/echarts.min.js"></script>
+  <script src="/static/marked.min.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">A2A</span>
+      <h1>多智能体看盘台</h1>
+      <span class="sub">Client 编排 · 3 个 Service 通过 A2A 协议协作</span>
+    </div>
+    <div id="agent-status" class="agents"></div>
+  </header>
+
+  <main>
+    <!-- 左：对话编排 -->
+    <section class="panel chat-panel">
+      <div class="panel-head">
+        对话编排
+        <span class="hint">自然语言提问，Client 自动调度 Service</span>
+      </div>
+      <div id="messages" class="messages"></div>
+      <div id="trace" class="trace"></div>
+      <div class="quick">
+        <button data-q="Mag7 里面哪个公司的股价到了 BOLL 下轨，此时 RSI 是多少？">Mag7 触下轨</button>
+        <button data-q="先算一下 1+1 等于多少，再告诉我自选股里量比最高的是哪只">1+1 与量比</button>
+        <button data-q="分析一下贵州茅台的 BOLL、RSI 和神奇九转">茅台技术面</button>
+      </div>
+      <form id="chat-form">
+        <textarea id="chat-input" rows="2" placeholder="例如：Mag7 里哪个公司股价到了 BOLL 下轨，此时 RSI 是多少？"></textarea>
+        <button class="primary" type="submit" id="send-btn">发送</button>
+      </form>
+    </section>
+
+    <!-- 右：图表与表格 -->
+    <section class="panel">
+      <div class="panel-head">
+        行情与指标
+        <div class="toolbar">
+          <select id="market">
+            <option value="us">美股 (Yahoo)</option>
+            <option value="cn">A股 (腾讯/东财/新浪)</option>
+          </select>
+          <input type="text" id="symbol" value="AAPL" placeholder="AAPL / 600519" />
+          <select id="days">
+            <option value="60">60 根</option>
+            <option value="120">120 根</option>
+            <option value="180" selected>180 根</option>
+            <option value="250">250 根</option>
+          </select>
+          <button type="button" id="load-chart">加载图表</button>
+          <button type="button" id="load-quotes">自选股行情</button>
+          <button type="button" id="load-screen">量比&gt;1 筛选</button>
+        </div>
+      </div>
+      <div id="chart-title" class="chart-title"></div>
+      <div id="chart"></div>
+      <div id="summary" class="summary"></div>
+      <div class="table-wrap"><table class="grid" id="metrics"></table></div>
+      <div class="section-title" id="signals"></div>
+      <div class="section-title" id="listing-title"></div>
+      <div class="table-wrap"><table class="grid" id="listing"></table></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,157 @@
+# A2A 多智能体看盘台 —— 一键部署
+#
+#   docker build -t a2a-stock:latest .
+#   docker compose up -d
+#
+# 五个容器：
+#   redis       缓存（查询结果 3 天）
+#   cn-market   Service A  A股行情智能体      :8001（仅内网）
+#   us-market   Service B  美股行情智能体      :8002（仅内网）
+#   indicator   Service C  技术指标计算智能体  :8003（仅内网）
+#   web         Web 看板（同时也是一个 A2A Client）:8000 → 宿主机 127.0.0.1:8080
+#
+# 三个 Service 之间互不认识，全部调用都由 web(Client) 按 AgentCard 编排。
+#
+# 注意：镜像在 deploy/remote_setup.sh 里用 `docker build` 单独构建，
+# 这里不写 build:，避免 compose 对同一镜像并行重复构建。
+
+name: a2a-stock
+
+x-common: &common
+  image: a2a-stock:latest
+  env_file:
+    - .env
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: a2a-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - allkeys-lru
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    networks: [a2a]
+
+  cn-market:
+    <<: *common
+    container_name: a2a-cn-market
+    command: ["python", "service_cn_market.py"]
+    environment:
+      A2A_HOST: cn-market          # AgentCard 里对外声明的主机名
+      A2A_BIND_HOST: 0.0.0.0
+      REDIS_URL: redis://redis:6379/0
+      HISTORY_DB: /data/history.db
+    volumes:
+      - a2a-data:/data
+    mem_limit: 224m
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [a2a]
+
+  us-market:
+    <<: *common
+    container_name: a2a-us-market
+    command: ["python", "service_us_market.py"]
+    environment:
+      A2A_HOST: us-market
+      A2A_BIND_HOST: 0.0.0.0
+      REDIS_URL: redis://redis:6379/0
+      HISTORY_DB: /data/history.db
+    volumes:
+      - a2a-data:/data
+    mem_limit: 448m                # pandas / numpy / yfinance 比较吃内存
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8002/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [a2a]
+
+  indicator:
+    <<: *common
+    container_name: a2a-indicator
+    command: ["python", "service_indicator.py"]
+    environment:
+      A2A_HOST: indicator
+      A2A_BIND_HOST: 0.0.0.0
+      REDIS_URL: redis://redis:6379/0
+      HISTORY_DB: /data/history.db
+    volumes:
+      - a2a-data:/data
+    mem_limit: 224m
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8003/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [a2a]
+
+  web:
+    <<: *common
+    container_name: a2a-web
+    command: ["python", "web_app.py"]
+    environment:
+      A2A_HOST: web
+      WEB_BIND_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      CN_MARKET_URL: http://cn-market:8001
+      US_MARKET_URL: http://us-market:8002
+      INDICATOR_URL: http://indicator:8003
+      REDIS_URL: redis://redis:6379/0
+      HISTORY_DB: /data/history.db
+    volumes:
+      - a2a-data:/data
+    mem_limit: 320m
+    ports:
+      # 只绑到本机回环，由 nginx 反向代理对外，A2A 端口不对公网暴露
+      - "127.0.0.1:8080:8000"
+    depends_on:
+      cn-market:
+        condition: service_started
+      us-market:
+        condition: service_started
+      indicator:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [a2a]
+
+volumes:
+  a2a-data:
+
+networks:
+  a2a:
+    driver: bridge

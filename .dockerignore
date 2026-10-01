@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.git/
+.gitignore
+.dockerignore
+.idea/
+.DS_Store
+
+# 密钥与本地数据不进镜像（用 env_file 注入）
+.env
+history.db
+history.db-wal
+history.db-shm
+*.log
+
+# 本地部署工具不属于运行时
+deploy.py
+run.py
+
+# 测试残留
+*.egg-info/
