@@ -26,7 +26,14 @@ REMOTE_DIR = os.getenv("DEPLOY_DIR", "/opt/a2a")
 
 LOCAL_ROOT = Path(__file__).resolve().parent
 SKIP_DIRS = {".venv", "__pycache__", ".git", "node_modules", ".idea"}
-SKIP_FILES = {"history.db", "history.db-wal", "history.db-shm", ".DS_Store"}
+# .env 是「环境相关」的：服务器上那份含共享基础设施密码，不能被本地开发版覆盖
+SKIP_FILES = {
+    "history.db",
+    "history.db-wal",
+    "history.db-shm",
+    ".DS_Store",
+    ".env",
+}
 
 
 def connect() -> paramiko.SSHClient:

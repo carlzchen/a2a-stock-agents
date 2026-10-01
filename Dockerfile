@@ -14,6 +14,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
+# 允许构建时指定 PyPI 镜像源（国内服务器建议用清华源，默认走官方源）
+# 用法：docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple .
+ARG PIP_INDEX_URL
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
