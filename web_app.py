@@ -76,7 +76,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     warm.cancel()
 
 
-app = FastAPI(title="A2A 多智能体看盘台", lifespan=lifespan)
+app = FastAPI(title="Cyron Terminal", lifespan=lifespan)
 app.mount("/static", VersionedStatic(directory=str(STATIC)), name="static")
 history.init(HISTORY_DB)
 userdb.init(HISTORY_DB)

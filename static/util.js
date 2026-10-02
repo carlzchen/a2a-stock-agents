@@ -1,8 +1,9 @@
-/* 看盘台 —— 通用小工具（各脚本共用，按 index.html 里的顺序加载） */
+/* Cyron Terminal —— 通用小工具（各脚本共用，按 index.html 里的顺序加载） */
 'use strict';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const APP_NAME = 'Cyron Terminal';
 const USER = window.__USER__ || { username: 'guest', display_name: '访客' };
 const mobileQuery = window.matchMedia('(max-width: 899px)');
 const isMobile = () => mobileQuery.matches;

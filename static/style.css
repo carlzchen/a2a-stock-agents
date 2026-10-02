@@ -1,4 +1,4 @@
-/* 看盘台 —— 行情终端风格：细线分区、灰阶界面，颜色只留给涨跌（红涨绿跌）。
+/* Cyron Terminal —— 行情终端风格：细线分区、灰阶界面，颜色只留给涨跌（红涨绿跌）。
    电脑：左自选 / 中 K 线 / 右对话；手机：自选和行情两页 + 底部对话栏，字号放大。 */
 
 :root {
@@ -102,8 +102,9 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 }
 .brand { display: flex; align-items: center; gap: 9px; flex: none; }
 .logo { border-radius: 6px; display: block; }
-.brand-name { font-size: 15px; font-weight: 700; letter-spacing: .5px; }
-.brand-sub { font-size: 11px; color: var(--faint); }
+.brand-name { font-size: 15px; font-weight: 700; letter-spacing: .2px; }
+.brand-thin { font-weight: 400; color: var(--muted); }
+.brand-sub { font-size: 11px; color: var(--faint); padding-left: 9px; border-left: 1px solid var(--line); }
 .top-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; position: relative; }
 .icon-btn {
   height: 32px; min-width: 32px; padding: 0 8px; border-radius: 7px; color: var(--muted);
@@ -464,7 +465,7 @@ body.chat-hidden .chat { display: none; }
     padding: calc(6px + env(safe-area-inset-top)) 10px 6px 12px;
   }
   .brand-name { font-size: 18px; }
-  .brand-sub { display: none; }
+  .brand-sub, .topbar .brand-thin { display: none; }   /* 手机顶栏窄，只留 Cyron */
   .page-seg { margin-left: 4px; }
   .page-seg button { padding: 6px 16px; font-size: 16px; }
   .icon-btn { height: 40px; min-width: 40px; }

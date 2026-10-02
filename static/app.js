@@ -1,4 +1,4 @@
-/* 看盘台 —— 主逻辑（原生 JS，无构建链）
+/* Cyron Terminal —— 主逻辑（原生 JS，无构建链）
  *
  *   左栏   搜索、大盘指数、我的自选（可增删、拖动排序、勾选对比）
  *   看板   单只股票（K 线 + 指标）/ 多只对比（并排 K 线、涨幅叠加）/ 列表
@@ -115,7 +115,7 @@ function renderStockHead(data) {
       ? `<span class="stock-price ${signClass(head.pct)}">${fmt(head.price)}</span>
          <span class="stock-chg ${signClass(head.pct)}">${signed(head.change)}　${signed(head.pct)}%</span>`
       : '<span class="muted">正在取数…</span>'}</span>`;
-  document.title = `${title} · 看盘台`;
+  document.title = `${title} · ${APP_NAME}`;
 }
 
 function renderStats(data) {
@@ -377,7 +377,7 @@ function renderCompare() {
   const cmp = state.compare;
   destroyCompareCharts();
   $('#cmp-title').textContent = cmp.title || `对比 ${cmp.items.length} 只`;
-  document.title = `${$('#cmp-title').textContent} · 看盘台`;
+  document.title = `${$('#cmp-title').textContent} · ${APP_NAME}`;
   $$('#cmp-mode button').forEach((b) => b.classList.toggle('on', b.dataset.mode === cmp.mode));
   $$('#cmp-range button').forEach((b) => b.classList.toggle('on', Number(b.dataset.range) === cmp.range));
   $('#cmp-grid').hidden = cmp.mode !== 'grid';
@@ -515,7 +515,7 @@ async function openTable(table) {
   renderTable(table);
   showView('table');
   setPage('board');
-  document.title = `${table.title || '列表'} · 看盘台`;
+  document.title = `${table.title || '列表'} · ${APP_NAME}`;
   if (!table.fill || !table.items.length) return;
   try {   // 后端只给了代码，价格和涨跌幅在这里补上
     const data = await api('/api/quotes?items=' + itemsParam(table.items));

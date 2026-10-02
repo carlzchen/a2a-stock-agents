@@ -1,4 +1,4 @@
-/* 看盘台 —— 图表封装（TradingView Lightweight Charts）
+/* Cyron Terminal —— 图表封装（TradingView Lightweight Charts）
  *
  *   KChart        一张 K 线图。完整版带成交量 + RSI/MACD 副图；mini 版只有主图，给"并排对比"用
  *   OverlayChart  涨幅叠加：几只股票各画一条"相对起点涨跌幅"的线
