@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 from datetime import datetime
 from typing import Any
@@ -266,6 +267,53 @@ class UsMarketData:
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "source": "eastmoney",
             }
+        return out
+
+    # ================================================================== #
+    # 名称 -> 代码（腾讯搜索，支持中文名 / 拼音首字母 / 代码）
+    # ================================================================== #
+    def resolve(self, keyword: str, limit: int = 6) -> list[dict[str, Any]]:
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return []
+        cache = get_cache()
+        key = cache.make_key("us", "resolve", keyword.lower())
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            resp = self.session.get(
+                "https://smartbox.gtimg.cn/s3/",
+                params={"q": keyword, "t": "all"},
+                headers={"Referer": "https://gu.qq.com/"},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+            inner = resp.text.split('"')[1] if '"' in resp.text else ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("美股搜索失败：%s", exc)
+            return []
+
+        out: list[dict[str, Any]] = []
+        for group in inner.split("^"):
+            parts = group.split("~")
+            if len(parts) < 3 or parts[0] != "us":
+                continue
+            # 腾讯口径是 nvda.oq / tsm.n，Yahoo 只要点号前面那段
+            symbol = parts[1].split(".")[0].upper()
+            name = parts[2]
+            if "\\u" in name:
+                try:
+                    name = json.loads(f'"{name}"')
+                except Exception:  # noqa: BLE001
+                    pass
+            if not symbol or any(m["symbol"] == symbol for m in out):
+                continue
+            out.append({"symbol": symbol, "code": symbol, "name": name})
+            if len(out) >= limit:
+                break
+        cache.set(key, out, ttl=INFO_TTL)
         return out
 
     # ================================================================== #

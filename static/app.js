@@ -1,35 +1,69 @@
-/* A2A 多智能体看盘台 —— 前端逻辑（原生 JS + ECharts，无构建链） */
+/* 看盘台 —— 前端逻辑（原生 JS + Lightweight Charts，无构建链）
+ *
+ * 三件事：
+ *   1. 看板：K 线 + 指标 / 列表 / 指标对比，三种视图
+ *   2. 对话：流式接收后端事件，回答边出边显示，看板跟着工具结果实时切换
+ *   3. 语音：按一下说话 -> 录成 16k WAV -> /api/asr 转文字 -> 自动发送
+ */
+'use strict';
 
-const $ = (sel) => document.querySelector(sel);
-const UP = '#ef4444';      // 涨/阳线（A股习惯：红涨绿跌）
-const DOWN = '#22c55e';
-const WARN = '#f59e0b';
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const LC = window.LightweightCharts;
+const mobileQuery = window.matchMedia('(max-width: 899px)');
+const isMobile = () => mobileQuery.matches;
 
-const state = {
-  chart: null,
-  sessionId: 'web-' + Math.random().toString(36).slice(2, 10),
-  pools: {},
-  busy: false,
+const store = {
+  get(key, fallback) {
+    try {
+      const raw = localStorage.getItem('a2a.' + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try { localStorage.setItem('a2a.' + key, JSON.stringify(value)); } catch { /* 隐私模式下写不进去，忽略 */ }
+  },
 };
 
+const QUICK = [
+  '今天自选股怎么样',
+  '自选股里哪只跌到布林下轨了',
+  '自选股里量比最高的是哪只',
+  '美股七巨头谁最强',
+  '看看茅台',
+];
+
+const newSessionId = () => 'web-' + Math.random().toString(36).slice(2, 10);
+
+const state = {
+  sessionId: store.get('sid', null) || newSessionId(),
+  market: store.get('market', 'cn'),
+  focus: store.get('focus', { market: 'cn', symbol: '600519' }),
+  range: store.get('range', 130),
+  layers: store.get('layers', { boll: true, ma: !isMobile(), td: true }),
+  tts: store.get('tts', false),
+  ttsUnlocked: false,
+  asr: false,
+  busy: false,
+  chartData: null,
+  chartLoadedAt: 0,
+  table: null,          // 当前的列表 / 对比数据；打开单只股票后可以返回
+  history: store.get('msgs', []),
+  lastTrace: [],
+};
+store.set('sid', state.sessionId);
+
 /* ------------------------------------------------------------------ 工具 */
-// 用 location.origin 拼绝对地址：若直接用相对路径，在
-// http://user:pass@host/ 这种带凭据的地址下 baseURI 会含 userinfo，
-// 浏览器 fetch 规范禁止构造这种 Request，会直接抛错。
-const API_BASE = window.location.origin;
-
-function apiUrl(path) {
-  return /^https?:\/\//i.test(path) ? path : API_BASE + path;
-}
-
 async function api(path, options) {
-  const res = await fetch(apiUrl(path), options);
+  const res = await fetch(window.location.origin + path, options);
   const raw = await res.text();
   let data;
   try {
     data = raw ? JSON.parse(raw) : {};
   } catch {
-    throw new Error('返回内容不是 JSON：' + raw.slice(0, 200));
+    throw new Error('服务器返回异常');
   }
   if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
   return data;
@@ -42,7 +76,7 @@ function esc(text) {
 
 /** 把模型返回的 Markdown 渲染成 HTML，并去掉可能注入的脚本 */
 function mdToHtml(text) {
-  let html = marked.parse(String(text ?? ''));
+  const html = marked.parse(String(text ?? ''));
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
@@ -53,435 +87,1196 @@ function mdToHtml(text) {
 function fmt(value, digits = 2) {
   if (value === null || value === undefined || value === '') return '-';
   const num = Number(value);
-  if (!Number.isFinite(num)) return '-';
-  return num.toFixed(digits);
+  return Number.isFinite(num) ? num.toFixed(digits) : '-';
+}
+
+function signed(value, digits = 2) {
+  const num = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(num)) return '-';
+  return (num > 0 ? '+' : '') + num.toFixed(digits);
 }
 
 function signClass(value) {
-  if (value === null || value === undefined) return '';
-  return Number(value) > 0 ? 'pos' : Number(value) < 0 ? 'neg' : '';
+  const num = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(num) || num === 0) return '';
+  return num > 0 ? 'pos' : 'neg';
 }
 
-/* ------------------------------------------------------------------ 智能体状态 */
-async function loadServices() {
-  const box = $('#agent-status');
-  try {
-    const data = await api('/api/services');
-    state.pools = data.pools || {};
-    box.innerHTML = data.services
-      .map(
-        (s) => `<div class="agent ${s.online ? '' : 'off'}" title="${esc(s.description || s.error || '')}">
-          <span class="dot"></span>${esc(s.name)}
-          <small>${s.online ? `${s.skills.length} 技能 · A2A ${esc(s.protocolVersion)}` : '离线'}</small>
-        </div>`
-      )
-      .join('');
-    const offline = data.services.filter((s) => !s.online);
-    if (offline.length) {
-      addMessage('assistant', `⚠️ 有 ${offline.length} 个 Service 未启动：${offline.map((s) => esc(s.name)).join('、')}。请确认 run.py 已把所有服务拉起。`);
-    }
-  } catch (err) {
-    box.innerHTML = `<div class="agent off"><span class="dot"></span>无法连接后端</div>`;
+// 行情源里有些名字带空格（"五 粮 液"），显示时去掉
+const cleanName = (name) => String(name || '').replace(/(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fffA-Za-z])/g, '');
+const plainSymbol = (symbol) => String(symbol || '').toUpperCase().replace(/^(SH|SZ|BJ)(?=\d{6}$)/, '');
+const marketLabel = (market) => (market === 'cn' ? 'A股' : '美股');
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+function hexAlpha(hex, alpha) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+function bigNumber(value) {
+  const num = Number(value);
+  if (!value || !Number.isFinite(num)) return '-';
+  if (num >= 1e12) return (num / 1e12).toFixed(2) + ' 万亿';
+  if (num >= 1e8) return (num / 1e8).toFixed(0) + ' 亿';
+  return num.toFixed(0);
+}
+
+let toastTimer = null;
+function toast(text, ms = 2600) {
+  const box = $('#toast');
+  box.textContent = text;
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.hidden = true; }, ms);
+}
+
+/* ------------------------------------------------------------------ K 线图 */
+const chart = { api: null, series: {}, markers: null, rows: [] };
+const LINE_COLORS = { boll: '#8b7cf6', ma5: '#f59e0b', ma10: '#06b6d4', ma60: '#ec4899' };
+
+function chartOptions() {
+  const muted = cssVar('--muted');
+  return {
+    autoSize: true,
+    layout: {
+      background: { type: 'solid', color: cssVar('--surface') },
+      textColor: muted,
+      fontSize: 12,
+      fontFamily: cssVar('--font'),
+      attributionLogo: false,   // 署名放在"技术细节"里
+      panes: { separatorColor: cssVar('--line'), enableResize: false },
+    },
+    grid: { vertLines: { visible: false }, horzLines: { color: cssVar('--grid') } },
+    rightPriceScale: { borderVisible: false },
+    timeScale: { borderVisible: false, rightOffset: 2, minBarSpacing: 1.5 },
+    crosshair: {
+      mode: LC.CrosshairMode.Normal,
+      vertLine: { color: muted, labelBackgroundColor: cssVar('--text') },
+      horzLine: { color: muted, labelBackgroundColor: cssVar('--text') },
+    },
+    localization: { locale: 'zh-CN', dateFormat: 'yyyy-MM-dd' },
+    // 手机上竖着滑是翻页面，横着滑才是拖 K 线
+    handleScroll: { vertTouchDrag: false },
+  };
+}
+
+function buildChart() {
+  if (chart.api) chart.api.remove();
+  const api_ = LC.createChart($('#chart'), chartOptions());
+  const up = cssVar('--up');
+  const down = cssVar('--down');
+  const quiet = { priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
+  const line = (color, extra = {}, pane = 0) =>
+    api_.addSeries(LC.LineSeries, { color, lineWidth: 1, ...quiet, ...extra }, pane);
+
+  const s = {};
+  s.candle = api_.addSeries(LC.CandlestickSeries, {
+    upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down,
+    priceLineColor: cssVar('--muted'),
+  });
+  s.bollUpper = line(LINE_COLORS.boll, { lineStyle: LC.LineStyle.Dashed });
+  s.bollMid = line(hexAlpha(LINE_COLORS.boll, 0.55));
+  s.bollLower = line(LINE_COLORS.boll, { lineStyle: LC.LineStyle.Dashed });
+  s.ma5 = line(LINE_COLORS.ma5);
+  s.ma10 = line(LINE_COLORS.ma10);
+  s.ma60 = line(LINE_COLORS.ma60);
+  s.volume = api_.addSeries(LC.HistogramSeries, { priceFormat: { type: 'volume' }, ...quiet }, 1);
+  s.rsi = api_.addSeries(LC.LineSeries, {
+    color: cssVar('--accent'), lineWidth: 2, priceLineVisible: false, crosshairMarkerVisible: false,
+    priceFormat: { type: 'price', precision: 1, minMove: 0.1 },
+    autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }),
+  }, 2);
+  for (const level of [70, 30]) {
+    s.rsi.createPriceLine({
+      price: level, color: cssVar('--muted'), lineWidth: 1, lineStyle: LC.LineStyle.Dotted, axisLabelVisible: false, title: '',
+    });
   }
+
+  const panes = api_.panes();
+  if (panes.length === 3) {
+    panes[0].setStretchFactor(6);
+    panes[1].setStretchFactor(1.3);
+    panes[2].setStretchFactor(2);
+  }
+
+  chart.api = api_;
+  chart.series = s;
+  chart.markers = LC.createSeriesMarkers(s.candle, []);
+  api_.subscribeCrosshairMove((param) => {
+    const index = param && param.logical != null ? Math.round(param.logical) : -1;
+    renderLegend(index >= 0 && index < chart.rows.length ? index : chart.rows.length - 1);
+  });
+}
+
+function setChartData(data) {
+  if (!chart.api) buildChart();
+  const rows = [];
+  const keep = [];           // rows 在原数组里的下标，指标序列按它对齐
+  let lastDate = '';
+  (data.rows || []).forEach((r, i) => {
+    const date = String(r.date || '').slice(0, 10);
+    if (!date || date <= lastDate) return;   // 图表库要求时间严格递增
+    lastDate = date;
+    rows.push({ ...r, date });
+    keep.push(i);
+  });
+  chart.rows = rows;
+  chart.ind = (data.indicators || {}).series || {};
+  chart.keep = keep;
+
+  const s = chart.series;
+  const up = cssVar('--up');
+  const down = cssVar('--down');
+  const pick = (arr) => rows.map((r, i) => {
+    const v = arr ? arr[keep[i]] : null;
+    return v == null ? { time: r.date } : { time: r.date, value: v };
+  });
+
+  s.candle.setData(rows.map((r) => ({
+    time: r.date,
+    open: r.open ?? r.close,
+    high: r.high ?? Math.max(r.open ?? r.close, r.close),
+    low: r.low ?? Math.min(r.open ?? r.close, r.close),
+    close: r.close,
+  })));
+  const boll = chart.ind.boll || {};
+  const ma = chart.ind.ma || {};
+  s.bollUpper.setData(pick(boll.upper));
+  s.bollMid.setData(pick(boll.mid));
+  s.bollLower.setData(pick(boll.lower));
+  s.ma5.setData(pick(ma.ma5));
+  s.ma10.setData(pick(ma.ma10));
+  s.ma60.setData(pick(ma.ma60));
+  s.volume.setData(rows.map((r) => ({
+    time: r.date,
+    value: r.volume ?? 0,
+    color: hexAlpha(r.close >= (r.open ?? r.close) ? up : down, 0.5),
+  })));
+  s.rsi.setData(pick(chart.ind.rsi));
+
+  applyLayers();
+  applyRange();
+  renderLegend(rows.length - 1);
+}
+
+function applyLayers() {
+  const s = chart.series;
+  if (!s.candle) return;
+  const { boll, ma, td } = state.layers;
+  for (const key of ['bollUpper', 'bollMid', 'bollLower']) s[key].applyOptions({ visible: boll });
+  for (const key of ['ma5', 'ma10', 'ma60']) s[key].applyOptions({ visible: ma });
+
+  // 神奇九转：只在"第 9 根"那一天打标记
+  const marks = [];
+  if (td && chart.ind && chart.ind.td) {
+    chart.rows.forEach((r, i) => {
+      const item = chart.ind.td[chart.keep[i]];
+      if (!item || item.count !== 9) return;
+      const buy = item.direction === 'buy';
+      marks.push({
+        time: r.date,
+        position: buy ? 'belowBar' : 'aboveBar',
+        shape: buy ? 'arrowUp' : 'arrowDown',
+        color: buy ? cssVar('--up') : cssVar('--down'),
+        text: '9',
+      });
+    });
+  }
+  chart.markers.setMarkers(marks);
+  $$('#layer-toggles .tog').forEach((btn) => btn.classList.toggle('on', !!state.layers[btn.dataset.layer]));
+}
+
+function applyRange() {
+  const total = chart.rows.length;
+  if (!chart.api || !total) return;
+  const span = Math.min(state.range, total);
+  chart.api.timeScale().setVisibleLogicalRange({ from: total - span - 0.5, to: total + 1.5 });
+  $$('#range-seg button').forEach((btn) => btn.classList.toggle('on', Number(btn.dataset.range) === state.range));
+}
+
+function renderLegend(index) {
+  const row = chart.rows[index];
+  if (!row) { $('#legend').innerHTML = ''; return; }
+  const prev = chart.rows[index - 1];
+  const pct = prev ? ((row.close - prev.close) / prev.close) * 100 : null;
+  const at = (arr) => (arr ? arr[chart.keep[index]] : null);
+  const ind = chart.ind || {};
+  const boll = ind.boll || {};
+  const ma = ind.ma || {};
+  const dot = (color) => `<span class="dot" style="background:${color}"></span>`;
+  const parts = [
+    `<span><b>${esc(row.date)}</b></span>`,
+    `<span>开 <b>${fmt(row.open)}</b> 高 <b>${fmt(row.high)}</b> 低 <b>${fmt(row.low)}</b> 收 <b class="${signClass(pct)}">${fmt(row.close)}</b>` +
+      (pct == null ? '' : ` <b class="${signClass(pct)}">${signed(pct)}%</b>`) + '</span>',
+  ];
+  if (state.layers.boll && at(boll.upper) != null) {
+    parts.push(`<span>${dot(LINE_COLORS.boll)}布林 <b>${fmt(at(boll.upper))}</b> / <b>${fmt(at(boll.mid))}</b> / <b>${fmt(at(boll.lower))}</b></span>`);
+  }
+  if (state.layers.ma) {
+    for (const key of ['ma5', 'ma10', 'ma60']) {
+      if (at(ma[key]) != null) parts.push(`<span>${dot(LINE_COLORS[key])}${key.toUpperCase()} <b>${fmt(at(ma[key]))}</b></span>`);
+    }
+  }
+  if (at(ind.rsi) != null) parts.push(`<span>${dot(cssVar('--accent'))}RSI <b>${fmt(at(ind.rsi), 1)}</b></span>`);
+  $('#legend').innerHTML = parts.join('');
+}
+
+function setChartState(text) {
+  $('#view-stock').classList.toggle('loading', text.startsWith('正在'));
+  const box = $('#chart-state');
+  box.hidden = !text;
+  box.textContent = text || '';
+}
+
+/* ------------------------------------------------------------------ 单只股票视图 */
+function renderStockHead({ market, symbol, name, rows }) {
+  const code = plainSymbol(symbol);
+  const title = name && name !== code ? cleanName(name) : code;
+  const last = rows && rows[rows.length - 1];
+  const prev = rows && rows[rows.length - 2];
+  const change = last && prev ? last.close - prev.close : null;
+  const pct = change != null && prev.close ? (change / prev.close) * 100 : null;
+  const back = state.table
+    ? `<button type="button" class="back-btn" id="back-btn"><svg viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></svg>返回列表</button>`
+    : '';
+  const quote = last
+    ? `<span class="stock-price ${signClass(pct)}">${fmt(last.close)}</span>
+       <span class="pill ${signClass(pct)}">${signed(change)}　${signed(pct)}%</span>
+       <span class="stock-date">${esc(String(last.date).slice(0, 10))} 收盘</span>`
+    : `<span class="stock-date">正在取数…</span>`;
+  $('#stock-head').innerHTML = `
+    <div class="stock-id">
+      ${back}
+      <span class="stock-name">${esc(title)}</span>
+      <span class="mkt">${marketLabel(market)}</span>
+      ${title === code ? '' : `<span class="stock-code">${esc(code)}</span>`}
+    </div>
+    <div class="stock-quote">${quote}</div>`;
+  const backBtn = $('#back-btn');
+  if (backBtn) backBtn.addEventListener('click', () => showView('table'));
+  document.title = `${title} · 看盘台`;
+}
+
+/** 把指标读数翻译成一句大白话 + 四个读数格子 */
+function renderVerdict(ind) {
+  const boll = ind.boll || {};
+  const rsi = ind.rsi || {};
+  const ma = ind.ma || {};
+  const td = ind.td || {};
+
+  let score = 0;
+  if (ma.above_ma20 === true) score += 1; else if (ma.above_ma20 === false) score -= 1;
+  if (ma.bull_align === true) score += 1; else if (ma.bull_align === false) score -= 1;
+  if (rsi.value >= 55) score += 1; else if (rsi.value <= 45) score -= 1;
+  const tone = score >= 2 ? 'strong' : score <= -2 ? 'weak' : 'flat';
+  const title = { strong: '走势偏强', weak: '走势偏弱', flat: '震荡整理' }[tone];
+
+  const nearLower = boll.dist_to_lower_pct != null && boll.dist_to_lower_pct <= 1;
+  const nearUpper = boll.dist_to_upper_pct != null && boll.dist_to_upper_pct >= -1;
+  const notes = [];
+  if (ma.above_ma20 != null) notes.push(ma.above_ma20 ? '股价在 20 日均线上方' : '股价在 20 日均线下方');
+  if (ma.bull_align != null) notes.push(ma.bull_align ? '短期均线向上' : '短期均线向下');
+  if (nearLower) notes.push('已经碰到布林下轨，属于超跌位置');
+  else if (nearUpper) notes.push('已经碰到布林上轨，短线有压力');
+  if (rsi.value < 30) notes.push('RSI 进入超卖区');
+  else if (rsi.value > 70) notes.push('RSI 进入超买区，偏热');
+  if (td.count >= 9) notes.push(td.direction === 'buy' ? '九转买入结构走完，留意反弹' : '九转卖出结构走完，留意回落');
+
+  const position = {
+    跌破下轨: '跌破下轨', 下轨与中轨之间: '中轨下方', 中轨与上轨之间: '中轨上方', 突破上轨: '突破上轨',
+  }[boll.position] || '-';
+  const tiles = [
+    {
+      label: '布林带位置', value: position, hit: nearLower || nearUpper,
+      // 离哪条轨近就报哪条
+      sub: boll.lower == null ? '' : (boll.percent_b ?? 0.5) < 0.5
+        ? `距下轨 ${fmt(Math.abs(boll.dist_to_lower_pct), 1)}%`
+        : `距上轨 ${fmt(Math.abs(boll.dist_to_upper_pct), 1)}%`,
+    },
+    { label: `RSI(${rsi.n || 14})`, value: fmt(rsi.value, 1), hit: rsi.value < 30 || rsi.value > 70, sub: rsi.zone || '' },
+    {
+      label: '均线', value: ma.bull_align == null ? '-' : ma.bull_align ? '多头排列' : '空头排列', hit: false,
+      sub: ma.ma20 == null ? '' : `20 日线 ${fmt(ma.ma20)}`,
+    },
+    {
+      label: '神奇九转', hit: td.count >= 9,
+      value: td.direction ? `${td.direction === 'buy' ? '买入' : '卖出'}第 ${td.count} 根` : '无结构',
+      sub: td.count >= 9 ? '结构已完成' : '连续 9 根成结构',
+    },
+  ];
+
+  $('#verdict').className = `card verdict tone-${tone}`;
+  $('#verdict').innerHTML = `
+    <div class="verdict-main">
+      <div class="verdict-title"><span class="tone-dot"></span>${title}</div>
+      <div class="verdict-text">${esc(notes.join('；'))}${notes.length ? '。' : ''}</div>
+    </div>
+    <div class="tiles">${tiles.map((t) => `
+      <div class="tile ${t.hit ? 'hit' : ''}">
+        <div class="tile-label">${esc(t.label)}</div>
+        <div class="tile-value">${esc(t.value)}</div>
+        <div class="tile-sub">${esc(t.sub)}</div>
+      </div>`).join('')}
+    </div>`;
+}
+
+function renderMetrics(ind) {
+  const boll = ind.boll || {};
+  const ma = ind.ma || {};
+  const items = [
+    ['收盘价', fmt(ind.last_close)],
+    ['数据日期', esc(String(ind.last_date || '-').slice(0, 10))],
+    ['布林上轨', fmt(boll.upper)],
+    ['布林中轨', fmt(boll.mid)],
+    ['布林下轨', fmt(boll.lower)],
+    ['布林带宽', fmt(boll.bandwidth_pct, 1) + '%'],
+    ['MA5', fmt(ma.ma5)],
+    ['MA10', fmt(ma.ma10)],
+    ['MA20', fmt(ma.ma20)],
+    ['MA60', fmt(ma.ma60)],
+    ['距 20 日线', signed(ma.dist_to_ma20_pct, 1) + '%'],
+    [`RSI(${(ind.rsi || {}).n || 14})`, fmt((ind.rsi || {}).value, 1)],
+    ['神奇九转', esc((ind.td || {}).label || '-')],
+    ['K 线根数', ind.bars ?? '-'],
+  ];
+  $('#metrics').innerHTML = items
+    .map(([k, v]) => `<div class="metric"><span>${k}</span><span>${v}</span></div>`)
+    .join('');
+}
+
+let chartToken = 0;
+async function openStock(market, symbol, { name = '', keepTable = false } = {}) {
+  if (!keepTable) state.table = null;
+  showView('stock');
+  const same = state.chartData && state.chartData.market === market &&
+    plainSymbol(state.chartData.symbol) === plainSymbol(symbol);
+  state.focus = { market, symbol: plainSymbol(symbol) };
+  store.set('focus', state.focus);
+  markActiveChip();
+
+  if (same && Date.now() - state.chartLoadedAt < 60000) {
+    renderStockHead(state.chartData);   // 只需要刷新"返回列表"按钮
+    return;
+  }
+  const token = ++chartToken;
+  renderStockHead({ market, symbol, name, rows: null });
+  setChartState('正在取数…');
+  try {
+    const data = await api(`/api/chart?symbol=${encodeURIComponent(symbol)}&market=${market}`);
+    if (token !== chartToken) return;
+    state.chartData = data;
+    state.chartLoadedAt = Date.now();
+    renderStockHead(data);
+    renderVerdict(data.indicators || {});
+    renderMetrics(data.indicators || {});
+    setChartData(data);
+    setChartState('');
+  } catch (err) {
+    if (token !== chartToken) return;
+    setChartState('没取到数据：' + err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ 列表 / 对比视图 */
+function rowHtml(kind, item) {
+  const code = plainSymbol(item.symbol || item.code);
+  const tags = [];
+  let hit = false;
+  let price = '';
+  const tag = (label, value, isHit = false) => {
+    if (isHit) hit = true;
+    tags.push(`<span class="tag ${isHit ? 'hit' : ''}">${label} <b>${value}</b></span>`);
+  };
+
+  if (kind === 'indicators') {
+    const nearLower = item.dist_to_lower_pct != null && item.dist_to_lower_pct <= 1;
+    const nearUpper = item.dist_to_upper_pct != null && item.dist_to_upper_pct >= -1;
+    if (nearLower) tag('布林', `触及下轨（${signed(item.dist_to_lower_pct, 1)}%）`, true);
+    else if (nearUpper) tag('布林', `触及上轨（${signed(item.dist_to_upper_pct, 1)}%）`, true);
+    else if (item.boll_position) tag('布林', `${esc(item.boll_position)} · 距下轨 ${fmt(item.dist_to_lower_pct, 1)}%`);
+    if (item.rsi != null) tag('RSI', `${fmt(item.rsi, 1)} ${esc(item.rsi_zone || '')}`, item.rsi < 30 || item.rsi > 70);
+    if (item.td_label) tag('九转', esc(item.td_label), item.td_count >= 9);
+    price = `<div class="num">${fmt(item.price)}</div><div class="sub">${esc(String(item.date || '').slice(5, 10))} 收盘</div>`;
+  } else if (kind === 'fundamentals') {
+    if (item.forward_pe != null) tag('预期PE', fmt(item.forward_pe, 1));
+    if (item.trailing_pe != null) tag('PE(TTM)', fmt(item.trailing_pe, 1));
+    if (item.sector) tag('行业', esc(item.sector));
+    price = `<div class="num">${bigNumber(item.market_cap)}</div><div class="sub">市值（美元）</div>`;
+  } else {
+    if (item.turnover_rate != null) tag('换手', fmt(item.turnover_rate) + '%');
+    if (item.volume_ratio != null) tag('量比', fmt(item.volume_ratio));
+    if (item.pe_dynamic != null) tag('动态PE', fmt(item.pe_dynamic, 1));
+    price = item.price == null
+      ? '<div class="sub">行情加载中</div>'
+      : `<div class="num ${signClass(item.change_pct)}">${fmt(item.price)}</div>
+         <div class="sub ${signClass(item.change_pct)}">${signed(item.change_pct)}%</div>`;
+  }
+
+  const name = item.name && item.name !== code ? cleanName(item.name) : code;
+  const html = `<button type="button" class="row ${hit ? 'hit' : ''}" data-market="${esc(item.market)}" data-symbol="${esc(code)}" data-name="${esc(name)}">
+    <div class="row-main"><div class="row-name">${esc(name)}</div><div class="row-code">${esc(code)} · ${marketLabel(item.market)}</div></div>
+    <div class="row-tags">${tags.join('')}</div>
+    <div class="row-price tnum">${price}</div>
+  </button>`;
+  return { html, hit };
+}
+
+function renderTable(table) {
+  $('#table-title').textContent = table.title || '列表';
+  const items = table.items || [];
+  // 触轨 / 超买超卖 / 九转成结构的排在最前面
+  const rows = items.map((item) => rowHtml(table.kind, item));
+  rows.sort((a, b) => Number(b.hit) - Number(a.hit));
+  $('#rows').innerHTML = items.length
+    ? rows.map((r) => r.html).join('')
+    : '<p class="muted" style="padding:12px 10px">没有符合条件的股票</p>';
+}
+
+async function openTable(table) {
+  state.table = table;
+  renderTable(table);
+  showView('table');
+  document.title = `${table.title || '列表'} · 看盘台`;
+  if (!table.fill || !table.items.length) return;
+  // 后端只给了代码，价格和涨跌幅在这里补上
+  const market = table.items[0].market;
+  try {
+    const codes = table.items.map((i) => i.symbol).join(',');
+    const data = await api(`/api/quotes?market=${market}&codes=${encodeURIComponent(codes)}`);
+    const bySymbol = new Map(data.quotes.map((q) => [plainSymbol(q.code || q.symbol), q]));
+    table.items = table.items.map((item) => ({ ...item, ...(bySymbol.get(plainSymbol(item.symbol)) || {}), symbol: item.symbol, market }));
+    table.fill = false;
+    if (state.table === table) renderTable(table);
+  } catch { /* 补不上就只显示名称 */ }
+}
+
+function showView(name) {
+  $('#view-stock').hidden = name !== 'stock';
+  $('#view-table').hidden = name !== 'table';
+  // 手机上的"解读"卡片：单只股票时放在结论卡下面，列表时放在最上面
+  const insight = $('#insight');
+  if (name === 'stock') $('#verdict').after(insight);
+  else $('#board').prepend(insight);
+  if (name === 'table') markActiveChip(true);
+}
+
+/** 对话里一出数据，看板立刻跟着切过去 */
+function applyBoard(event) {
+  if (event.view === 'stock') openStock(event.market, event.symbol, { name: event.name || '' });
+  else if (event.view === 'table') openTable(event);
+  if (isMobile()) window.scrollTo({ top: 0, behavior: 'smooth' });
+  else $('#board').scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* ------------------------------------------------------------------ 自选股 */
+function markActiveChip(none = false) {
+  $$('#watch-chips .chip').forEach((chip) => {
+    chip.classList.toggle('on', !none && chip.dataset.market === state.focus.market &&
+      chip.dataset.symbol === plainSymbol(state.focus.symbol));
+  });
+}
+
+function renderWatch(market, quotes) {
+  const box = $('#watch-chips');
+  if (!quotes.length) {
+    box.innerHTML = '<span class="muted" style="padding:8px 4px">行情暂时取不到</span>';
+    return;
+  }
+  box.innerHTML = quotes.map((q) => {
+    const code = plainSymbol(q.code || q.symbol);
+    const name = q.name && q.name !== code ? cleanName(q.name) : code;
+    return `<button type="button" class="chip" data-market="${market}" data-symbol="${esc(code)}" data-name="${esc(name)}">
+      <span class="chip-name">${esc(name)}</span>
+      <span class="chip-num ${signClass(q.change_pct)}">${fmt(q.price)}　${signed(q.change_pct)}%</span>
+    </button>`;
+  }).join('');
+  markActiveChip($('#view-stock').hidden);
+}
+
+async function loadWatch() {
+  const market = state.market;
+  $$('#market-seg button').forEach((btn) => btn.classList.toggle('on', btn.dataset.market === market));
+  try {
+    const data = await api(`/api/quotes?market=${market}`);
+    if (market === state.market) renderWatch(market, data.quotes || []);
+  } catch {
+    if (market === state.market && !$('#watch-chips .chip')) renderWatch(market, []);
+  }
+}
+
+/* ------------------------------------------------------------------ 搜索 */
+let searchTimer = null;
+let searchSeq = 0;
+
+function closeSearch() {
+  $('#search-pop').hidden = true;
+  $('#search-pop').innerHTML = '';
+}
+
+function runSearch() {
+  const q = $('#search').value.trim();
+  clearTimeout(searchTimer);
+  if (!q) { closeSearch(); return; }
+  searchTimer = setTimeout(async () => {
+    const seq = ++searchSeq;
+    try {
+      const data = await api('/api/resolve?q=' + encodeURIComponent(q));
+      if (seq !== searchSeq) return;
+      const pop = $('#search-pop');
+      pop.innerHTML = data.matches.length
+        ? data.matches.map((m, i) => `<button type="button" class="search-item ${i === 0 ? 'on' : ''}"
+            data-market="${m.market}" data-symbol="${esc(m.symbol)}" data-name="${esc(m.name)}">
+            <span class="mkt">${marketLabel(m.market)}</span><span>${esc(m.name)}</span><span class="code">${esc(m.symbol)}</span>
+          </button>`).join('')
+        : '<div class="muted" style="padding:10px">没有找到，换个名字或代码试试</div>';
+      pop.hidden = false;
+    } catch { /* 搜索失败不打扰用户 */ }
+  }, 220);
+}
+
+function pickSearch(item) {
+  if (!item) return;
+  $('#search').value = '';
+  $('#search').blur();
+  closeSearch();
+  openStock(item.dataset.market, item.dataset.symbol, { name: item.dataset.name });
 }
 
 /* ------------------------------------------------------------------ 对话 */
-function addMessage(role, html) {
-  const wrap = document.createElement('div');
-  wrap.className = `msg ${role}`;
-  wrap.innerHTML = `<div class="who">${role === 'user' ? '你' : 'Client 编排助手'}</div><div class="bubble">${html}</div>`;
-  $('#messages').appendChild(wrap);
-  $('#messages').scrollTop = $('#messages').scrollHeight;
-  return wrap;
+function scrollMessages() {
+  const box = $('#messages');
+  box.scrollTop = box.scrollHeight;
 }
 
-function renderTrace(trace) {
-  const box = $('#trace');
-  if (!trace || !trace.length) {
-    box.innerHTML = '<div class="title">本轮 A2A 调用链路：无</div>';
-    return;
+function addMessage(role, text) {
+  const el = document.createElement('div');
+  el.className = `msg ${role}`;
+  el.innerHTML = '<div class="bubble"></div>';
+  const bubble = el.firstChild;
+  if (role === 'user') bubble.textContent = text;
+  else bubble.innerHTML = `<div class="md">${mdToHtml(text)}</div>`;
+  $('#messages').appendChild(el);
+  scrollMessages();
+  return { el, bubble, role, text, trace: [] };
+}
+
+function setFoot(msg, html) {
+  let foot = $('.msg-foot', msg.el);
+  if (!html) { if (foot) foot.remove(); return; }
+  if (!foot) {
+    foot = document.createElement('div');
+    foot.className = 'msg-foot';
+    msg.el.appendChild(foot);
   }
-  const rows = trace
-    .map((t) => {
-      const note = (t.progress || []).join(' / ');
-      return `<div class="step">
-        <span class="arrow">Client →</span>
-        <b>${esc(t.service_name)}</b>
-        <span class="tag">${esc(t.skill)}</span>
-        <span class="${t.state === 'completed' ? 'ok' : 'bad'}">${esc(t.state)}</span>
-        <span class="msg-text">${t.ms} ms</span>
-        <span class="msg-text">${esc(note)}</span>
-      </div>`;
-    })
-    .join('');
-  box.innerHTML = `<div class="title">本轮 A2A 调用链路（${trace.length} 次）</div>${rows}`;
+  foot.innerHTML = html;
 }
 
-async function send(text) {
-  if (state.busy) return;
-  const question = (text || $('#chat-input').value).trim();
+function saveHistory() {
+  store.set('msgs', state.history.slice(-24));
+}
+
+/* 手机上的"解读"卡片，内容和当前这条回答同步 */
+function insightStep(text) {
+  $('#insight').hidden = false;
+  $('#insight-step').textContent = text || '';
+}
+
+function insightRender(html) {
+  const body = $('#insight-body');
+  body.innerHTML = html;
+  body.classList.remove('clamp');
+  const more = $('#insight-more');
+  const limit = parseFloat(getComputedStyle(body).fontSize) * 9.4;
+  const tooLong = body.scrollHeight > limit + 24;
+  more.hidden = !tooLong;
+  more.textContent = '展开全文';
+  if (tooLong) body.classList.add('clamp');
+}
+
+async function readEvents(res, onEvent) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      for (const line of block.split('\n')) {
+        if (line.startsWith('data:')) onEvent(JSON.parse(line.slice(5)));
+      }
+    }
+  }
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  $('#send').disabled = busy;
+  $('#mic').disabled = busy;
+}
+
+async function ask(text) {
+  const question = String(text || '').trim();
   if (!question) return;
-  state.busy = true;
-  $('#send-btn').disabled = true;
-  addMessage('user', esc(question));
-  $('#chat-input').value = '';
-  const pending = addMessage('assistant', '<span class="pending">正在通过 A2A 调度 Service …</span>');
+  if (state.busy) { toast('上一个问题还在回答，稍等一下'); return; }
+  setBusy(true);
+  closeChat();
+  stopSpeaking();
+
+  addMessage('user', question);
+  state.history.push({ role: 'user', text: question });
+  const msg = addMessage('assistant', '');
+  setFoot(msg, '<span class="spinner"></span><span>正在理解问题</span>');
+  insightStep('正在理解问题');
+  insightRender('');
+
+  let answer = '';
+  let scheduled = false;
+  const paint = () => {
+    scheduled = false;
+    const html = mdToHtml(answer);
+    $('.md', msg.bubble).innerHTML = html;
+    insightRender(html);
+    scrollMessages();
+  };
+  const schedule = () => {
+    if (!scheduled) { scheduled = true; requestAnimationFrame(paint); }
+  };
 
   try {
-    const data = await api('/api/chat', {
+    const res = await fetch(window.location.origin + '/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: question, session_id: state.sessionId }),
     });
-    pending.querySelector('.bubble').innerHTML = mdToHtml(data.answer);
-    renderTrace(data.trace);
+    if (!res.ok || !res.body) throw new Error(`服务器开小差了（${res.status}）`);
+
+    await readEvents(res, (event) => {
+      if (event.type === 'step') {
+        setFoot(msg, `<span class="spinner"></span><span>${esc(event.text)}</span>`);
+        insightStep(event.text);
+      } else if (event.type === 'trace') {
+        msg.trace.push(event.trace);
+      } else if (event.type === 'board') {
+        applyBoard(event);
+      } else if (event.type === 'delta') {
+        answer += event.text;
+        schedule();
+      } else if (event.type === 'reset') {
+        answer = '';
+        schedule();
+      } else if (event.type === 'done') {
+        answer = event.answer;
+        msg.trace = event.trace || msg.trace;
+        schedule();
+      } else if (event.type === 'error') {
+        throw new Error(event.message);
+      }
+    });
+
+    if (!answer) throw new Error('没有收到回答，请再试一次');
+    msg.text = answer;
+    state.history.push({ role: 'assistant', text: answer });
+    state.lastTrace = msg.trace;
+    insightStep('');
+    if (msg.trace.length) {
+      setFoot(msg, `<button type="button" class="link-btn">调用了 ${msg.trace.length} 次智能体 · 看链路</button>`);
+      $('.link-btn', msg.el).addEventListener('click', () => openTech(msg.trace));
+    } else {
+      setFoot(msg, '');
+    }
+    speak(firstLine(answer));
   } catch (err) {
-    pending.className = 'msg error';
-    pending.querySelector('.bubble').textContent = '出错：' + err.message;
+    msg.el.className = 'msg error';
+    msg.bubble.textContent = '出错了：' + err.message;
+    setFoot(msg, '');
+    insightStep('');
+    insightRender(`<p>${esc('出错了：' + err.message)}</p>`);
   } finally {
-    state.busy = false;
-    $('#send-btn').disabled = false;
-    $('#messages').scrollTop = $('#messages').scrollHeight;
+    saveHistory();
+    setBusy(false);
+    scrollMessages();
   }
 }
 
-/* ------------------------------------------------------------------ 图表 */
-function lineStyle(color, type = 'solid', width = 1.4) {
-  return {
-    symbol: 'none',
-    smooth: true,
-    connectNulls: false,
-    lineStyle: { color, type, width },
-    itemStyle: { color },
-  };
+function openChat() {
+  $('#chat').classList.add('open');
+  $('#chat-backdrop').hidden = false;
+  scrollMessages();
 }
 
-/** 神奇九转标记：结构完成（计数 >= 9）的位置标在 K 线上下方 */
-function tdMarkPoints(td, rows) {
-  if (!td || !td.length) return undefined;
-  const points = [];
-  let lastShown = -99;
-  td.forEach((item, i) => {
-    if (!item || item.count < 9 || i >= rows.length) return;
-    if (i - lastShown < 3) return; // 避免标记太密集
-    lastShown = i;
-    const row = rows[i];
-    const isBuy = item.direction === 'buy';
-    const y = isBuy ? Number(row.low) * 0.982 : Number(row.high) * 1.018;
-    points.push({
-      name: '九转',
-      coord: [row.date, y],
-      value: item.count,
-      symbol: 'pin',
-      symbolSize: 30,
-      itemStyle: { color: isBuy ? WARN : '#a78bfa' },
-      label: { color: '#0b1020', fontSize: 10, fontWeight: 'bold', formatter: '{c}' },
-    });
-  });
-  return points.length ? { data: points } : undefined;
+function closeChat() {
+  $('#chat').classList.remove('open');
+  $('#chat-backdrop').hidden = true;
 }
 
-function renderChart(data) {
-  const rows = data.rows || [];
-  const ind = data.indicators || {};
-  const s = ind.series || {};
-  const dates = rows.map((r) => r.date);
-
-  const candle = rows.map((r) => [r.open, r.close, r.low, r.high]);
-  const volumes = rows.map((r) => ({
-    value: r.volume,
-    itemStyle: { color: r.close >= r.open ? 'rgba(239,68,68,.55)' : 'rgba(34,197,94,.55)' },
-  }));
-
-  const series = [
-    {
-      name: 'K线',
-      type: 'candlestick',
-      data: candle,
-      itemStyle: { color: UP, color0: DOWN, borderColor: UP, borderColor0: DOWN },
-      markPoint: tdMarkPoints(s.td, rows),
-    },
-  ];
-
-  if (s.boll) {
-    series.push({ name: 'BOLL上轨', type: 'line', data: s.boll.upper, ...lineStyle(WARN, 'dashed') });
-    series.push({ name: 'BOLL中轨', type: 'line', data: s.boll.mid, ...lineStyle('#eab308') });
-    series.push({ name: 'BOLL下轨', type: 'line', data: s.boll.lower, ...lineStyle(WARN, 'dashed') });
-  }
-  if (s.ma) {
-    const colors = { ma5: '#60a5fa', ma10: '#38bdf8', ma20: '#a78bfa', ma60: '#f472b6' };
-    Object.entries(s.ma).forEach(([key, values]) =>
-      series.push({ name: key.toUpperCase(), type: 'line', data: values, ...lineStyle(colors[key] || '#94a3b8') }));
-  }
-  series.push({ name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: volumes, barWidth: '62%' });
-
-  if (s.rsi) {
-    series.push({
-      name: `RSI${s.rsi_n || 14}`,
-      type: 'line',
-      xAxisIndex: 2,
-      yAxisIndex: 2,
-      data: s.rsi,
-      ...lineStyle('#38bdf8', 'solid', 1.6),
-      markLine: {
-        silent: true,
-        symbol: 'none',
-        data: [{ yAxis: 70 }, { yAxis: 30 }],
-        lineStyle: { color: '#64748b', type: 'dashed' },
-        label: { formatter: '{c}', color: '#94a3b8' },
-      },
-    });
-  }
-
-  state.chart.setOption(
-    {
-      backgroundColor: 'transparent',
-      animation: false,
-      textStyle: { color: '#cbd5e1' },
-      legend: {
-        top: 4, left: 10, itemWidth: 14, itemHeight: 8,
-        textStyle: { color: '#8b9ab8', fontSize: 11 },
-        data: series.map((x) => x.name),
-      },
-      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' }, backgroundColor: '#0f172a', borderColor: '#24304f' },
-      axisPointer: { link: [{ xAxisIndex: 'all' }] },
-      grid: [
-        { left: 58, right: 20, top: 34, height: '48%' },
-        { left: 58, right: 20, top: '58%', height: '13%' },
-        { left: 58, right: 20, top: '75%', height: '17%' },
-      ],
-      xAxis: [0, 1, 2].map((i) => ({
-        type: 'category',
-        gridIndex: i,
-        data: dates,
-        boundaryGap: true,
-        axisLine: { lineStyle: { color: '#24304f' } },
-        axisLabel: { show: i === 2, color: '#8b9ab8', fontSize: 11 },
-        axisTick: { show: false },
-        splitLine: { show: false },
-        min: 'dataMin',
-        max: 'dataMax',
-      })),
-      yAxis: [
-        {
-          scale: true, gridIndex: 0, position: 'left',
-          splitLine: { lineStyle: { color: '#1b2440' } },
-          axisLabel: { color: '#8b9ab8', fontSize: 11 },
-        },
-        {
-          gridIndex: 1, splitNumber: 2, axisLabel: { show: false },
-          splitLine: { show: false }, axisLine: { show: false }, axisTick: { show: false },
-        },
-        {
-          gridIndex: 2, min: 0, max: 100, splitNumber: 2,
-          axisLabel: { color: '#8b9ab8', fontSize: 11 },
-          splitLine: { lineStyle: { color: '#1b2440' } },
-        },
-      ],
-      dataZoom: [
-        { type: 'inside', xAxisIndex: [0, 1, 2], start: 55, end: 100 },
-        { type: 'slider', xAxisIndex: [0, 1, 2], bottom: 4, height: 16, start: 55, end: 100,
-          textStyle: { color: '#8b9ab8', fontSize: 10 } },
-      ],
-      series,
-    },
-    true
-  );
+function greet() {
+  addMessage('assistant',
+    '想看哪只股票，直接说名字就行，比如"看看茅台"。\n\n也可以问："自选股里哪只跌到下轨了？"');
 }
 
-function renderSummary(ind) {
-  const boll = ind.boll || {};
-  const rsi = ind.rsi || {};
-  const td = ind.td || {};
-  const hitLower = (boll.dist_to_lower_pct ?? 99) <= 1;
-  const hitUpper = (boll.dist_to_upper_pct ?? -99) >= -1;
-
-  const chips = [
-    `<div class="chip ${hitLower ? 'hit' : ''}">BOLL 位置 <b>${esc(boll.position || '-')}</b></div>`,
-    `<div class="chip ${hitLower ? 'hit' : ''}">距下轨 <b>${fmt(boll.dist_to_lower_pct, 2)}%</b></div>`,
-    `<div class="chip ${hitUpper ? 'hit' : ''}">距上轨 <b>${fmt(boll.dist_to_upper_pct, 2)}%</b></div>`,
-    `<div class="chip ${rsi.value < 30 || rsi.value > 70 ? 'hit' : ''}">RSI <b>${fmt(rsi.value, 2)}</b> ${esc(rsi.zone || '')}</div>`,
-    `<div class="chip ${td.count >= 9 ? 'hit' : ''}">九转 <b>${esc(td.label || '-')}</b></div>`,
-  ];
-  $('#summary').innerHTML = chips.join('');
+function clearChat() {
+  state.history = [];
+  state.sessionId = newSessionId();   // 换一个会话，后端的上下文也随之清空
+  store.set('sid', state.sessionId);
+  saveHistory();
+  $('#messages').innerHTML = '';
+  $('#insight').hidden = true;
+  greet();
 }
 
-function renderMetrics(data) {
-  const ind = data.indicators || {};
-  const boll = ind.boll || {};
-  const ma = ind.ma || {};
-  const rows = [
-    ['收盘价', fmt(ind.last_close, 3)],
-    ['数据日期', esc(ind.last_date)],
-    ['K线根数', ind.bars],
-    [`BOLL(${boll.n},${boll.k}) 中轨`, fmt(boll.mid, 3)],
-    ['BOLL 上轨', fmt(boll.upper, 3)],
-    ['BOLL 下轨', fmt(boll.lower, 3)],
-    ['距下轨', fmt(boll.dist_to_lower_pct, 2) + '%'],
-    ['距上轨', fmt(boll.dist_to_upper_pct, 2) + '%'],
-    ['带宽', fmt(boll.bandwidth_pct, 2) + '%'],
-    ['MA5', fmt(ma.ma5, 3)],
-    ['MA10', fmt(ma.ma10, 3)],
-    ['MA20', fmt(ma.ma20, 3)],
-    ['MA60', fmt(ma.ma60, 3)],
-    [`RSI(${(ind.rsi || {}).n || 14})`, fmt((ind.rsi || {}).value, 2)],
-    ['神奇九转', esc((ind.td || {}).label || '-')],
-  ];
-  $('#metrics').innerHTML =
-    `<thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>` +
-    rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('') +
-    '</tbody>';
-
-  const signals = ind.signals || [];
-  $('#signals').innerHTML = signals.length
-    ? '信号：' + signals.map((x) => `<span class="tag hit">${esc(x)}</span>`).join(' ')
-    : '';
+function autoGrow() {
+  const input = $('#input');
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+  $('#send').classList.toggle('ready', !!input.value.trim());
 }
 
-function renderChartTitle(data) {
-  const ind = data.indicators || {};
-  const rows = data.rows || [];
-  const symbol = data.symbol || '';
-  const name = data.name && data.name !== symbol ? data.name : '';
-  const close = ind.last_close;
-  const prev = rows.length > 1 ? rows[rows.length - 2].close : null;
-  const change = close != null && prev ? close - prev : null;
-  const pct = change != null && prev ? (change / prev) * 100 : null;
-
-  const head = name
-    ? `<span>${esc(name)}</span><span class="code">${esc(symbol)}</span>`
-    : `<span>${esc(symbol)}</span>`;
-  const tail =
-    `<span class="price ${signClass(pct)}">${fmt(close, 3)}</span>` +
-    (pct == null
-      ? ''
-      : `<span class="${signClass(pct)}">${pct >= 0 ? '+' : ''}${fmt(pct, 2)}%</span>`) +
-    `<span class="code">${esc(ind.last_date || '')} · ${ind.bars || rows.length} 根日K</span>`;
-  $('#chart-title').innerHTML = head + tail;
+function submitInput() {
+  const input = $('#input');
+  const text = input.value;
+  if (!text.trim() || state.busy) return;
+  input.value = '';
+  autoGrow();
+  unlockTts();
+  if (isMobile()) input.blur();
+  ask(text);
 }
 
-async function loadChart(symbol, market, days) {
-  symbol = (symbol || $('#symbol').value).trim();
-  market = market || $('#market').value;
-  days = Number(days || $('#days').value);
-  if (!symbol) return;
-
-  if (!state.chart) {
-    $('#chart').innerHTML = '<div class="pending" style="padding:20px;color:#8b9ab8">正在通过 A2A 取数并计算指标 …</div>';
-  } else {
-    $('#summary').innerHTML = '<div class="chip"><b>加载中…</b></div>';
-  }
-
-  try {
-    const data = await api(`/api/chart?symbol=${encodeURIComponent(symbol)}&market=${market}&days=${days}`);
-    if (!state.chart) {
-      $('#chart').innerHTML = '';
-      state.chart = echarts.init($('#chart'));
-    }
-    state.chart.resize();
-    renderChart(data);
-    renderChartTitle(data);
-    renderSummary(data.indicators || {});
-    renderMetrics(data);
-    $('#symbol').value = symbol;
-    $('#market').value = market;
-    document.title = `${data.name || data.symbol} · A2A 看盘台`;
-  } catch (err) {
-    $('#summary').innerHTML = `<div class="chip hit">加载失败：${esc(err.message)}</div>`;
-    if (!state.chart) {
-      $('#chart').innerHTML = `<div class="pending" style="padding:20px;color:#ffb4b4">加载失败：${esc(err.message)}</div>`;
-    }
-  }
+/* ------------------------------------------------------------------ 朗读 */
+function firstLine(answer) {
+  const line = String(answer).split('\n').map((s) => s.trim()).find(Boolean) || '';
+  return line.replace(/[*_#>`|]/g, '').slice(0, 120);
 }
 
-/* ------------------------------------------------------------------ 表格 */
-function renderListing(title, quotes) {
-  $('#listing-title').innerHTML = title;
-  if (!quotes.length) {
-    $('#listing').innerHTML = '<tbody><tr><td>没有数据</td></tr></tbody>';
+function stopSpeaking() {
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+}
+
+/** iPhone 上第一次发声必须由点击触发，这里借用户的一次点击"解锁" */
+function unlockTts() {
+  if (!state.tts || state.ttsUnlocked || !('speechSynthesis' in window)) return;
+  const silent = new SpeechSynthesisUtterance(' ');
+  silent.volume = 0;
+  window.speechSynthesis.speak(silent);
+  state.ttsUnlocked = true;
+}
+
+function speak(text) {
+  if (!state.tts || !text || !('speechSynthesis' in window)) return;
+  const synth = window.speechSynthesis;
+  synth.cancel();
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.lang = 'zh-CN';
+  const voiceZh = synth.getVoices().find((v) => /zh[-_]CN/i.test(v.lang));
+  if (voiceZh) utter.voice = voiceZh;
+  synth.speak(utter);
+}
+
+function renderTtsButton() {
+  $('#btn-tts').setAttribute('aria-pressed', String(state.tts));
+}
+
+/* ------------------------------------------------------------------ 语音输入 */
+const voice = {
+  mode: null,        // 'record'（录音 + 服务器识别）或 'browser'（浏览器自带识别）
+  cancelled: false,
+  stream: null, ctx: null, proc: null, chunks: [],
+  startedAt: 0, floorSum: 0, floorCount: 0, loudMs: 0, lastLoud: 0, spoke: false, finishing: false,
+  rec: null, text: '', sendTimer: null, openTimer: null, watchdog: null,
+};
+
+function voiceUi(stateText, { thinking = false, text = null, canFinish = true } = {}) {
+  $('#voice').hidden = false;
+  $('#voice').classList.toggle('thinking', thinking);
+  $('#voice-state').textContent = stateText;
+  if (text !== null) $('#voice-text').textContent = text;
+  $('#voice-done').hidden = !canFinish;
+}
+
+function releaseVoice() {
+  clearTimeout(voice.sendTimer);
+  clearTimeout(voice.openTimer);
+  clearInterval(voice.watchdog);
+  if (voice.proc) { voice.proc.onaudioprocess = null; try { voice.proc.disconnect(); } catch { /* 已断开 */ } }
+  if (voice.stream) voice.stream.getTracks().forEach((t) => t.stop());
+  if (voice.ctx) voice.ctx.close().catch(() => {});
+  if (voice.rec) { voice.rec.onend = null; try { voice.rec.abort(); } catch { /* 已结束 */ } }
+  Object.assign(voice, { stream: null, ctx: null, proc: null, rec: null, chunks: [], mode: null });
+}
+
+function closeVoice() {
+  releaseVoice();
+  $('#voice').hidden = true;
+  $('#voice-ring').style.setProperty('--level', 0);
+}
+
+function cancelVoice() {
+  voice.cancelled = true;
+  closeVoice();
+}
+
+/** 识别出文字后停一下再发，让人看一眼识别得对不对，不对可以点取消 */
+function deliverVoice(text) {
+  if (voice.cancelled) return;
+  if (!text) {
+    closeVoice();
+    toast('没有听清，再点一下麦克风试试');
     return;
   }
-  const head = `<thead><tr>
-    <th>代码</th><th>名称</th><th>最新价</th><th>涨跌幅</th>
-    <th>换手率</th><th>量比</th><th>动态PE</th>
-  </tr></thead>`;
-  const body = quotes
-    .map((q) => `<tr>
-      <td class="clickable" data-symbol="${esc(q.code || q.symbol)}">${esc(q.code || q.symbol)}</td>
-      <td>${esc(q.name || '-')}</td>
-      <td>${fmt(q.price, 3)}</td>
-      <td class="${signClass(q.change_pct)}">${fmt(q.change_pct, 2)}%</td>
-      <td>${fmt(q.turnover_rate, 2)}%</td>
-      <td>${fmt(q.volume_ratio, 2)}</td>
-      <td>${fmt(q.pe_dynamic, 2)}</td>
-    </tr>`)
-    .join('');
-  $('#listing').innerHTML = head + '<tbody>' + body + '</tbody>';
-  $('#listing').querySelectorAll('td.clickable').forEach((cell) => {
-    cell.addEventListener('click', () => {
-      const code = cell.dataset.symbol;
-      loadChart(code, /^\d{6}$/.test(code) ? 'cn' : 'us');
+  voiceUi('马上发送', { text, canFinish: false });
+  voice.sendTimer = setTimeout(() => {
+    closeVoice();
+    ask(text);
+  }, 900);
+}
+
+function encodeWav(chunks, inRate, outRate = 16000) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const flat = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) { flat.set(c, offset); offset += c.length; }
+
+  const ratio = inRate / outRate;
+  const outLen = Math.floor(total / ratio);
+  const buffer = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buffer);
+  const ascii = (pos, str) => { for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i)); };
+  ascii(0, 'RIFF'); view.setUint32(4, 36 + outLen * 2, true); ascii(8, 'WAVE');
+  ascii(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, outRate, true); view.setUint32(28, outRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  ascii(36, 'data'); view.setUint32(40, outLen * 2, true);
+  // 降采样：每个输出点取对应输入区间的平均值（顺带起到低通的作用）
+  for (let i = 0; i < outLen; i++) {
+    const from = Math.floor(i * ratio);
+    const to = Math.min(total, Math.max(from + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = from; j < to; j++) sum += flat[j];
+    const sample = Math.max(-1, Math.min(1, sum / (to - from)));
+    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function finishRecording() {
+  if (voice.finishing || voice.mode !== 'record') return;
+  voice.finishing = true;
+  const chunks = voice.chunks;
+  const rate = voice.ctx.sampleRate;
+  const spoke = voice.spoke;
+  clearInterval(voice.watchdog);
+  voice.proc.onaudioprocess = null;
+  voice.stream.getTracks().forEach((t) => t.stop());
+
+  if (!spoke || !chunks.length) {
+    closeVoice();
+    toast('没有听到声音，再点一下麦克风试试');
+    return;
+  }
+  voiceUi('正在识别…', { thinking: true, canFinish: false });
+  try {
+    const data = await api('/api/asr', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: encodeWav(chunks, rate),
     });
+    deliverVoice(data.text);
+  } catch (err) {
+    if (voice.cancelled) return;
+    closeVoice();
+    toast(err.message || '语音识别失败');
+  }
+}
+
+function onAudio(event) {
+  const input = event.inputBuffer.getChannelData(0);
+  voice.chunks.push(new Float32Array(input));
+  let sum = 0;
+  for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+  const rms = Math.sqrt(sum / input.length);
+  const frameMs = (input.length / voice.ctx.sampleRate) * 1000;
+  const now = performance.now();
+  const elapsed = now - voice.startedAt;
+
+  // 开头 300 毫秒当作环境噪声，说话的判定门槛跟着环境走
+  if (elapsed < 300) { voice.floorSum += rms; voice.floorCount += 1; }
+  const floor = voice.floorCount ? Math.min(voice.floorSum / voice.floorCount, 0.012) : 0.005;
+  const threshold = Math.max(0.018, floor * 3.5);
+  if (rms > threshold) {
+    voice.loudMs += frameMs;
+    voice.lastLoud = now;
+    if (voice.loudMs > 250 && !voice.spoke) {
+      voice.spoke = true;
+      voiceUi('听到了，说完会自动发送');
+    }
+  }
+  $('#voice-ring').style.setProperty('--level', Math.min(1, rms * 7).toFixed(2));
+}
+
+/** 定时检查该不该收尾。不放在音频回调里，是因为麦克风没数据时回调根本不会来 */
+function voiceTick() {
+  if (voice.mode !== 'record' || voice.finishing) return;
+  const now = performance.now();
+  const elapsed = now - voice.startedAt;
+  if (voice.spoke && now - voice.lastLoud > 1500) finishRecording();       // 说完停顿 1.5 秒
+  else if (!voice.spoke && elapsed > 9000) finishRecording();              // 一直没声音
+  else if (elapsed > 30000) finishRecording();                             // 最长 30 秒
+}
+
+async function startRecording() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  Object.assign(voice, {
+    mode: 'record', cancelled: false, chunks: [], floorSum: 0, floorCount: 0,
+    loudMs: 0, lastLoud: 0, spoke: false, finishing: false,
   });
+  // AudioContext 必须在点击事件里同步创建，否则 iPhone 不让它出声 / 收音
+  voice.ctx = new AudioCtx();
+  voiceUi('正在打开麦克风…', { text: '', canFinish: false });
+  voice.openTimer = setTimeout(() => {
+    if (voice.mode === 'record' && !voice.stream) {
+      cancelVoice();
+      toast('麦克风没有打开，请在浏览器设置里允许这个网站使用麦克风', 4500);
+    }
+  }, 15000);
+  try {
+    voice.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    closeVoice();
+    toast(err && err.name === 'NotAllowedError'
+      ? '需要允许使用麦克风：在浏览器地址栏左边点"网站设置"打开麦克风'
+      : '打不开麦克风', 4500);
+    return;
+  }
+  if (voice.cancelled) { releaseVoice(); return; }
+  await voice.ctx.resume();
+  const source = voice.ctx.createMediaStreamSource(voice.stream);
+  voice.proc = voice.ctx.createScriptProcessor(4096, 1, 1);
+  const mute = voice.ctx.createGain();
+  mute.gain.value = 0;                 // 接到输出端才会触发回调，但不能把自己的声音放出来
+  source.connect(voice.proc);
+  voice.proc.connect(mute);
+  mute.connect(voice.ctx.destination);
+  voice.startedAt = performance.now();
+  voice.proc.onaudioprocess = onAudio;
+  voice.watchdog = setInterval(voiceTick, 300);
+  voiceUi('正在听，请说话');
 }
 
-async function loadQuotes() {
-  const market = $('#market').value;
+function startBrowserRecognition(Recognition) {
+  Object.assign(voice, { mode: 'browser', cancelled: false, text: '' });
+  const rec = new Recognition();
+  voice.rec = rec;
+  rec.lang = 'zh-CN';
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.onresult = (event) => {
+    voice.text = [...event.results].map((r) => r[0].transcript).join('');
+    voiceUi('听到了，说完会自动发送', { text: voice.text });
+  };
+  rec.onerror = (event) => {
+    if (event.error === 'not-allowed') toast('需要允许使用麦克风', 4000);
+  };
+  rec.onend = () => deliverVoice(voice.text.trim().replace(/[。.]$/, ''));
+  voiceUi('正在听，请说话', { text: '' });
+  try { rec.start(); } catch { closeVoice(); toast('语音暂时用不了'); }
+}
+
+function startVoice() {
+  if (state.busy) { toast('上一个问题还在回答，稍等一下'); return; }
+  stopSpeaking();
+  unlockTts();
+  const canRecord = navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+    (window.AudioContext || window.webkitAudioContext);
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (state.asr && canRecord) startRecording();
+  else if (Recognition) startBrowserRecognition(Recognition);
+  else toast('这个浏览器不支持语音，可以用键盘上的麦克风键', 4000);
+}
+
+function finishVoice() {
+  if (voice.mode === 'record') finishRecording();
+  else if (voice.mode === 'browser' && voice.rec) voice.rec.stop();
+}
+
+/* ------------------------------------------------------------------ 技术细节 */
+function renderTrace(trace) {
+  $('#trace').innerHTML = trace && trace.length
+    ? trace.map((t) => `<div class="step">
+        <span class="arrow">Client →</span><b>${esc(t.service_name)}</b><code>${esc(t.skill)}</code>
+        <span class="${t.state === 'completed' ? 'ok' : 'bad'}">${esc(t.state)}</span>
+        <span class="ms">${t.ms} ms</span>
+        ${(t.progress || []).length ? `<span class="note">${esc(t.progress.join(' / '))}</span>` : ''}
+      </div>`).join('')
+    : '<span class="muted">这次回答没有调用智能体</span>';
+}
+
+async function openTech(trace) {
+  const dialog = $('#tech');
+  renderTrace(trace || state.lastTrace);
+  if (dialog.showModal) dialog.showModal(); else dialog.setAttribute('open', '');
   try {
-    const data = await api(`/api/quotes?market=${market}`);
-    renderListing(`自选股行情（${market === 'cn' ? 'A股' : '美股'}，经 A2A 取自行情智能体）`, data.quotes);
-  } catch (err) {
-    renderListing('自选股行情加载失败：' + esc(err.message), []);
+    const data = await api('/api/services');
+    $('#agents').innerHTML = data.services.map((s) => `
+      <div class="agent ${s.online ? '' : 'off'}" title="${esc(s.description || s.error || '')}">
+        <span class="state"></span><b>${esc(s.name)}</b>
+        <small>${s.online ? `${s.skills.length} 个技能 · A2A ${esc(s.protocolVersion)}${s.streaming ? ' · 流式' : ''}` : '离线'}</small>
+      </div>`).join('');
+  } catch {
+    $('#agents').innerHTML = '<span class="muted">连不上后端</span>';
   }
 }
 
-async function loadScreen() {
-  try {
-    const data = await api('/api/screen?volume_ratio_min=1');
-    renderListing(`A股自选股筛选：量比 > 1（命中 ${data.matched_count} / ${data.scanned}）`, data.matched || []);
-  } catch (err) {
-    renderListing('筛选失败：' + esc(err.message), []);
+/* ------------------------------------------------------------------ 主题 */
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $('#theme-color').setAttribute('content', cssVar('--bg'));
+  if (chart.api) {
+    // 图表颜色是创建时定的，换主题直接重建最省事
+    chart.api.remove();
+    chart.api = null;
+    if (state.chartData) setChartData(state.chartData);
   }
+}
+
+/* ------------------------------------------------------------------ 手机适配 */
+function watchDock() {
+  // 底部对话栏是悬浮的，页面要给它让出同样高的空白
+  const dock = $('#chat');
+  const sync = () => {
+    if (!dock.classList.contains('open')) {
+      document.documentElement.style.setProperty('--dock-h', dock.offsetHeight + 'px');
+    }
+  };
+  new ResizeObserver(sync).observe(dock);
+  sync();
+
+  // 键盘弹出时把对话栏顶到键盘上面
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const lift = () => {
+    const covered = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+    document.documentElement.style.setProperty('--kb', (isMobile() ? covered : 0) + 'px');
+  };
+  vv.addEventListener('resize', lift);
+  vv.addEventListener('scroll', lift);
 }
 
 /* ------------------------------------------------------------------ 事件绑定 */
 function bind() {
-  $('#chat-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    send();
+  $('#composer').addEventListener('submit', (e) => { e.preventDefault(); submitInput(); });
+  $('#input').addEventListener('input', autoGrow);
+  $('#input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitInput(); }
   });
-  $('#chat-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+  $('#mic').addEventListener('click', startVoice);
+  $('#voice-cancel').addEventListener('click', cancelVoice);
+  $('#voice-done').addEventListener('click', finishVoice);
+
+  $('#quick').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.classList.contains('open-chat')) { openChat(); return; }
+    unlockTts();
+    ask(btn.dataset.q);
+  });
+  $('#chat-close').addEventListener('click', closeChat);
+  $('#chat-backdrop').addEventListener('click', closeChat);
+  $('#chat-clear').addEventListener('click', clearChat);
+  $('#insight-open').addEventListener('click', openChat);
+  $('#insight-more').addEventListener('click', () => {
+    const clamped = $('#insight-body').classList.toggle('clamp');
+    $('#insight-more').textContent = clamped ? '展开全文' : '收起';
+  });
+
+  $('#market-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn || btn.dataset.market === state.market) return;
+    state.market = btn.dataset.market;
+    store.set('market', state.market);
+    $('#watch-chips').innerHTML = '<span class="chip skeleton"></span>'.repeat(5);
+    loadWatch();
+  });
+  $('#watch-chips').addEventListener('click', (e) => {
+    const chip = e.target.closest('.chip[data-symbol]');
+    if (chip) openStock(chip.dataset.market, chip.dataset.symbol, { name: chip.dataset.name });
+  });
+  $('#rows').addEventListener('click', (e) => {
+    const row = e.target.closest('.row');
+    if (row) openStock(row.dataset.market, row.dataset.symbol, { name: row.dataset.name, keepTable: true });
+  });
+
+  $('#range-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    state.range = Number(btn.dataset.range);
+    store.set('range', state.range);
+    applyRange();
+  });
+  $('#layer-toggles').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tog');
+    if (!btn) return;
+    state.layers[btn.dataset.layer] = !state.layers[btn.dataset.layer];
+    store.set('layers', state.layers);
+    applyLayers();
+    renderLegend(chart.rows.length - 1);
+  });
+
+  $('#search').addEventListener('input', runSearch);
+  $('#search').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); pickSearch($('#search-pop .search-item')); }
+    if (e.key === 'Escape') { $('#search').value = ''; closeSearch(); }
+  });
+  $('#search-pop').addEventListener('click', (e) => pickSearch(e.target.closest('.search-item')));
+  document.addEventListener('click', (e) => { if (!e.target.closest('#search-box')) closeSearch(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) {
       e.preventDefault();
-      send();
+      $('#search').focus();
     }
   });
-  document.querySelectorAll('.quick button').forEach((btn) =>
-    btn.addEventListener('click', () => send(btn.dataset.q)));
-  $('#load-chart').addEventListener('click', () => loadChart());
-  $('#load-quotes').addEventListener('click', loadQuotes);
-  $('#load-screen').addEventListener('click', loadScreen);
-  $('#symbol').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); loadChart(); }
+
+  $('#btn-theme').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    store.set('theme', next);
+    applyTheme(next);
   });
-  $('#symbol').addEventListener('blur', () => {
-    const v = $('#symbol').value.trim();
-    if (/^\d{6}$/.test(v)) $('#market').value = 'cn';
-    else if (/^[A-Za-z.]{1,6}$/.test(v)) $('#market').value = 'us';
+  $('#btn-tts').addEventListener('click', () => {
+    state.tts = !state.tts;
+    store.set('tts', state.tts);
+    renderTtsButton();
+    if (state.tts) { state.ttsUnlocked = true; speak('已打开朗读'); } else stopSpeaking();
+    toast(state.tts ? '已打开朗读：回答的第一句会念出来' : '已关闭朗读');
   });
-  window.addEventListener('resize', () => state.chart && state.chart.resize());
+  $('#btn-tech').addEventListener('click', () => openTech());
+  $('#tech-close').addEventListener('click', () => $('#tech').close());
+  $('#tech').addEventListener('click', (e) => { if (e.target === $('#tech')) $('#tech').close(); });
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadWatch(); });
 }
 
-async function init() {
+/* ------------------------------------------------------------------ 启动 */
+function init() {
   bind();
-  addMessage(
-    'assistant',
-    '你好，我是 <b>Client 编排智能体</b>。你可以直接用中文提问，我会通过 <b>A2A 协议</b>把任务派给行情和指标 Service，' +
-      '并把每次调用链路显示在下方。右上角是三个 Service 的在线状态。<br><br>' +
-      '试试左边的问题模板，或者右上角「加载图表」看 K 线 + BOLL + RSI。'
-  );
-  await loadServices();
-  await loadChart('AAPL', 'us', 180);
+  renderTtsButton();
+  $('#theme-color').setAttribute('content', cssVar('--bg'));
+  $('#metrics-box').open = !isMobile();
+  $('#quick').innerHTML =
+    '<button type="button" class="open-chat">对话记录</button>' +
+    QUICK.map((q) => `<button type="button" data-q="${esc(q)}">${esc(q)}</button>`).join('');
+
+  if (state.history.length) state.history.forEach((m) => addMessage(m.role, m.text));
+  else greet();
+
+  watchDock();
+  api('/api/config').then((cfg) => { state.asr = !!cfg.asr; }).catch(() => {});
+  loadWatch();
+  setInterval(() => { if (!document.hidden) loadWatch(); }, 60000);
+  openStock(state.focus.market, state.focus.symbol);
 }
 
 init();

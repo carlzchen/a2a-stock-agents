@@ -15,9 +15,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 
 from openai import AsyncOpenAI
 
@@ -25,12 +26,15 @@ import history
 from a2a_client import A2AClient, A2AError, artifact_data, artifact_text, task_state
 from a2a_protocol import new_id
 from config import (
+    BOARD_DAYS,
     CN_MARKET_URL,
     HISTORY_DB,
     INDICATOR_URL,
     LLM_API_KEY,
     LLM_BASE_URL,
     LLM_MODEL,
+    US_ALIASES,
+    US_CN_NAMES,
     US_MARKET_URL,
     WATCHLIST_CN,
     WATCHLIST_US,
@@ -54,6 +58,7 @@ SYSTEM_PROMPT = f"""你是一个股票分析编排助手（Client 智能体）�
    - resolve     ：中文名/简拼 -> 代码
 2) 美股行情智能体（Yahoo，延迟约15分钟，日线级别足够）
    - get_quotes / get_kline / get_fundamentals（forward PE）
+   - resolve     ：中文名 -> 美股代码
 3) 技术指标计算智能体（纯本地计算）
    - calc_indicators ：BOLL / MA / RSI / 神奇九转
    - calculate       ：算术表达式
@@ -63,6 +68,13 @@ SYSTEM_PROMPT = f"""你是一个股票分析编排助手（Client 智能体）�
 - 计算指标前必须先取过对应标的的 K 线，否则会报"没有数据"。
 - 回答要具体：给出股票名、关键数值（收盘价、轨道价、RSI 数值、偏离百分比），不要空泛。
 - 涉及投资建议时要说明这只是技术面数据，不构成投资建议。
+
+回答的写法（用户多半在手机上看，也可能让手机念出来）：
+- 第一行先用一句不超过 40 个字的大白话给出结论，整句加粗、单独成行，不要加标题。
+- 然后再展开，最多 5 条要点，每条一行；能用列表就不用表格（手机屏幕窄）。
+- 你取过数据的股票，页面看板会自动画出 K 线和指标，所以不要在回答里大段罗列原始数据。
+- 用户的问题可能来自语音识别，会有同音错字（例如"毛台"是茅台、"英为达"是英伟达、"自悬谷"是自选股），按最可能的意思理解，不要纠结字面。
+- 始终用中文。需要调工具时直接调，调用之前不要输出任何文字。
 
 常用股票池：
 - Mag7 / 科技七巨头：{", ".join(named_pool("mag7"))}
@@ -153,6 +165,18 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "resolve_us_symbol",
+            "description": "通过 A2A 调用【美股行情智能体】把中文名解析成美股代码（不确定代码时再用）",
+            "parameters": {
+                "type": "object",
+                "properties": {"keyword": {"type": "string"}},
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "compute_indicators",
             "description": "通过 A2A 调用【技术指标计算智能体】对已取过K线的标的计算 BOLL / MA / RSI / 神奇九转，"
             "并返回触轨、超买超卖、九转成结构的清单",
@@ -183,6 +207,111 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+# --------------------------------------------------------------------------- #
+# 看板联动：把每次工具调用的结果翻译成"看板该展示什么"
+# --------------------------------------------------------------------------- #
+STEP_TEXT = {
+    "get_cn_market_data": "正在取 A 股行情和 K 线",
+    "get_us_market_data": "正在取美股 K 线",
+    "get_us_fundamentals": "正在取美股基本面",
+    "screen_cn_watchlist": "正在筛选自选股",
+    "resolve_cn_code": "正在查股票代码",
+    "resolve_us_symbol": "正在查美股代码",
+    "compute_indicators": "正在计算技术指标",
+    "calculate": "正在计算",
+}
+
+# 去掉这些口头语之后，如果只剩一个股票名，就不等 LLM 直接开图
+_FILLERS = re.compile(
+    r"帮我|给我|我想|我要|麻烦|请|看一看|看看|看一下|看下|查看|查一下|查查|分析一下|分析|打开|显示|切换到|切到|换成|"
+    r"股票|股价|走势图|走势|行情|日K线|K线|k线|图表|技术面|怎么样|如何|怎样|今天|现在|最近|一下|"
+    r"[的了吧呢啊呀嘛看查，。！？,.!?\s]"
+)
+# 这些全字母的词是指标名而不是股票代码
+_NOT_TICKERS = {"MA", "RSI", "BOLL", "PE", "TD", "K", "A", "KDJ", "MACD", "ETF", "MAG", "AI", "OK"}
+
+
+def _market_of(symbol: Any) -> str:
+    return "cn" if re.fullmatch(r"(sh|sz|bj)?\d{6}", str(symbol).lower()) else "us"
+
+
+def _plain(symbol: Any) -> str:
+    """SH600519 / sh600519 -> 600519；美股代码原样大写"""
+    text = str(symbol or "").upper()
+    return text[2:] if re.fullmatch(r"(SH|SZ|BJ)\d{6}", text) else text
+
+
+def board_for(tool: str, result: dict[str, Any]) -> dict[str, Any] | None:
+    """工具结果 -> 看板指令。单只股票开 K 线图，多只开列表 / 指标对比"""
+    if not result.get("ok"):
+        return None
+
+    if tool == "get_cn_market_data":
+        codes = [_plain(s) for s in result.get("stored") or []]
+        quotes = result.get("quotes") or []
+        if len(codes) == 1:
+            return {"view": "stock", "market": "cn", "symbol": codes[0], "name": (quotes or [{}])[0].get("name")}
+        items = [{**q, "symbol": q.get("code"), "market": "cn"} for q in quotes] or [
+            {"symbol": c, "market": "cn"} for c in codes
+        ]
+        return {"view": "table", "kind": "quotes", "title": "A 股行情", "items": items, "fill": not quotes}
+
+    if tool == "get_us_market_data":
+        symbols = [str(s).upper() for s in result.get("stored") or []]
+        if len(symbols) == 1:
+            return {"view": "stock", "market": "us", "symbol": symbols[0], "name": US_CN_NAMES.get(symbols[0])}
+        items = [{"symbol": s, "market": "us", "name": US_CN_NAMES.get(s) or s} for s in symbols]
+        return {"view": "table", "kind": "quotes", "title": "美股行情", "items": items, "fill": True}
+
+    if tool == "compute_indicators":
+        rows = [r for r in result.get("results") or [] if not r.get("error")]
+        if len(rows) < 2:
+            return None  # 单只股票的 K 线图在取数那一步已经打开了
+        items = []
+        for r in rows:
+            symbol = _plain(r.get("symbol"))
+            market = _market_of(symbol)
+            name = r.get("name")
+            if market == "us" and (not name or str(name).upper() == symbol):
+                name = US_CN_NAMES.get(symbol) or symbol
+            boll, rsi, td = r.get("boll") or {}, r.get("rsi") or {}, r.get("td") or {}
+            items.append(
+                {
+                    "symbol": symbol,
+                    "market": market,
+                    "name": name,
+                    "price": r.get("last_close"),
+                    "date": r.get("last_date"),
+                    "boll_position": boll.get("position"),
+                    "dist_to_lower_pct": boll.get("dist_to_lower_pct"),
+                    "dist_to_upper_pct": boll.get("dist_to_upper_pct"),
+                    "rsi": rsi.get("value"),
+                    "rsi_zone": rsi.get("zone"),
+                    "td_label": td.get("label"),
+                    "td_count": td.get("count"),
+                    "td_direction": td.get("direction"),
+                    "above_ma20": (r.get("ma") or {}).get("above_ma20"),
+                }
+            )
+        return {"view": "table", "kind": "indicators", "title": "技术指标对比", "items": items}
+
+    if tool == "screen_cn_watchlist":
+        items = [{**m, "symbol": m.get("code"), "market": "cn"} for m in result.get("matched") or []]
+        title = f"筛选结果：{result.get('scanned')} 只里命中 {result.get('matched_count')} 只"
+        return {"view": "table", "kind": "quotes", "title": title, "items": items}
+
+    if tool == "get_us_fundamentals":
+        items = [
+            {**f, "market": "us", "name": US_CN_NAMES.get(str(f.get("symbol")).upper()) or f.get("name")}
+            for f in result.get("fundamentals") or []
+        ]
+        if len(items) == 1:  # 只问了一只，K 线图比一行的表格有用
+            return {"view": "stock", "market": "us", "symbol": items[0].get("symbol"), "name": items[0].get("name")}
+        return {"view": "table", "kind": "fundamentals", "title": "美股基本面", "items": items}
+
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -335,7 +464,7 @@ class OrchestratorClient:
             codes = named_pool(args["pool"])
         if not codes:
             return {"ok": False, "error": "缺少 codes"}
-        days = int(args.get("days") or 120)
+        days = max(int(args.get("days") or 0), BOARD_DAYS)
 
         task = await self.call("cn_market", "get_kline", {"codes": codes, "days": days}, show_progress=True)
         payload = artifact_data(task)
@@ -382,7 +511,7 @@ class OrchestratorClient:
             symbols = named_pool(args["pool"])
         if not symbols:
             return {"ok": False, "error": "缺少 symbols"}
-        days = int(args.get("days") or 120)
+        days = max(int(args.get("days") or 0), BOARD_DAYS)
 
         task = await self.call("us_market", "get_kline", {"symbols": symbols, "days": days}, show_progress=True)
         payload = artifact_data(task)
@@ -445,6 +574,11 @@ class OrchestratorClient:
 
     async def _tool_resolve_cn_code(self, args: dict[str, Any]) -> dict[str, Any]:
         task = await self.call("cn_market", "resolve", {"keyword": args.get("keyword")}, show_progress=False)
+        data = artifact_data(task)
+        return {"ok": bool(data.get("matches")), "matches": data.get("matches") or []}
+
+    async def _tool_resolve_us_symbol(self, args: dict[str, Any]) -> dict[str, Any]:
+        task = await self.call("us_market", "resolve", {"keyword": args.get("keyword")}, show_progress=False)
         data = artifact_data(task)
         return {"ok": bool(data.get("matches")), "matches": data.get("matches") or []}
 
@@ -516,6 +650,7 @@ class OrchestratorClient:
             "get_us_fundamentals": self._tool_get_us_fundamentals,
             "screen_cn_watchlist": self._tool_screen_cn_watchlist,
             "resolve_cn_code": self._tool_resolve_cn_code,
+            "resolve_us_symbol": self._tool_resolve_us_symbol,
             "compute_indicators": self._tool_compute_indicators,
             "calculate": self._tool_calculate,
         }.get(name)
@@ -529,65 +664,190 @@ class OrchestratorClient:
             logger.exception("工具 %s 执行异常", name)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # ---------------- 快速定位：用户只是点名一只股票 ----------------
+    async def _search(self, service: str, keyword: str) -> list[dict[str, Any]]:
+        try:
+            task = await asyncio.wait_for(
+                self.call(service, "resolve", {"keyword": keyword}, show_progress=False), timeout=3.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info("快速定位：%s 搜索 %s 失败：%s", service, keyword, exc)
+            return []
+        return artifact_data(task).get("matches") or []
+
+    async def quick_focus(self, text: str) -> dict[str, Any] | None:
+        """不经 LLM，直接判断这句话是不是在点名某一只股票。
+
+        判断不了就返回 None，交给 LLM 走正常编排；宁可漏判也不要乱开图。
+        """
+        raw = (text or "").strip()
+        if not raw or len(raw) > 40:
+            return None
+
+        # 1) 句子里出现了美股中文叫法（只认恰好一只，多只说明是在做比较）
+        hits = {sym: alias for alias, sym in US_ALIASES.items() if alias in raw}
+        if len(hits) == 1:
+            sym, alias = next(iter(hits.items()))
+            return {"market": "us", "symbol": sym, "name": US_CN_NAMES.get(sym, alias)}
+        if len(hits) > 1:
+            return None
+
+        # 2) 句子里恰好有一个 6 位数字代码
+        codes = set(re.findall(r"(?<!\d)\d{6}(?!\d)", raw))
+        if len(codes) == 1:
+            code = next(iter(codes))
+            found = await self._search("cn_market", code)
+            if found:
+                return {"market": "cn", "symbol": found[0]["code"], "name": found[0]["name"]}
+            return None
+        if codes:
+            return None
+
+        # 3) 去掉口头语后只剩一个短词：当作股票名去搜
+        core = _FILLERS.sub("", raw)
+        if re.fullmatch(r"[A-Za-z]{1,5}", core):
+            symbol = core.upper()
+            if symbol in _NOT_TICKERS:
+                return None
+            for m in await self._search("us_market", symbol):
+                if m["symbol"] == symbol:
+                    return {"market": "us", "symbol": symbol, "name": US_CN_NAMES.get(symbol) or m["name"]}
+            return None
+        if not re.fullmatch(r"[\u4e00-\u9fff]{2,8}", core):
+            return None
+        if re.search(r"[哪谁啥么吗和与跟比或还及各几多少]|自选|筛选|巨头|大盘|市场", core):
+            return None
+        for m in await self._search("cn_market", core):
+            if core in m["name"]:
+                return {"market": "cn", "symbol": m["code"], "name": m["name"]}
+        for m in await self._search("us_market", core):
+            if core in m["name"]:
+                return {"market": "us", "symbol": m["symbol"], "name": m["name"]}
+        return None
+
     # ---------------- 主对话循环 ----------------
-    async def chat(self, user_text: str) -> str:
+    async def chat_stream(self, user_text: str) -> AsyncIterator[dict[str, Any]]:
+        """流式对话：边编排边产出事件，Web 看板据此实时更新
+
+        事件类型：
+          step   正在做什么（给人看的一句话）
+          trace  一次 A2A 调用的链路记录
+          board  看板该展示什么（单只股票 / 列表 / 指标对比）
+          delta  回答正文的增量
+          reset  之前的 delta 作废（模型先说了半句又去调工具）
+          done   最终回答 + 完整链路
+        """
         history.log_conversation(HISTORY_DB, "user", user_text, self.session_id)
         self.call_trace = []
+        sent = 0  # 已经推给前端的链路条数
+
+        yield {"type": "step", "text": "正在理解问题"}
+        focus = await self.quick_focus(user_text)
+        for trace in self.call_trace[sent:]:
+            yield {"type": "trace", "trace": trace}
+        sent = len(self.call_trace)
+
         messages: list[dict[str, Any]] = (
             [{"role": "system", "content": SYSTEM_PROMPT}]
             + self.history
             + [{"role": "user", "content": user_text}]
         )
+        if focus:
+            yield {"type": "board", "view": "stock", **focus}
+            messages.append(
+                {
+                    "role": "system",
+                    "content": f"系统已识别用户提到的标的：{focus['name']}（代码 {focus['symbol']}，"
+                    f"{'A股' if focus['market'] == 'cn' else '美股'}），不必再解析代码。",
+                }
+            )
 
+        answer = ""
         for _ in range(MAX_TOOL_ROUNDS):
-            response = await self.llm.chat.completions.create(
+            stream = await self.llm.chat.completions.create(
                 model=LLM_MODEL,
                 messages=messages,
                 tools=TOOLS,
                 tool_choice="auto",
                 temperature=0.2,
+                stream=True,
             )
-            message = response.choices[0].message
-            if not message.tool_calls:
-                answer = message.content or "（模型没有返回内容）"
-                self.history = self.history + [
-                    {"role": "user", "content": user_text},
-                    {"role": "assistant", "content": answer},
-                ]
-                self.history = self.history[-12:]
-                history.log_conversation(HISTORY_DB, "assistant", answer, self.session_id)
-                return answer
+            content = ""
+            calls: dict[int, dict[str, str]] = {}
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    content += delta.content
+                    yield {"type": "delta", "text": delta.content}
+                for tc in delta.tool_calls or []:
+                    slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        slot["name"] = tc.function.name
+                    if tc.function and tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
 
+            if not calls:
+                answer = content or "（模型没有返回内容）"
+                break
+
+            if content:
+                yield {"type": "reset"}
+            ordered = [calls[i] for i in sorted(calls)]
             messages.append(
                 {
                     "role": "assistant",
-                    "content": message.content,
+                    "content": content or None,
                     "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-                        }
-                        for tc in message.tool_calls
+                        {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+                        for c in ordered
                     ],
                 }
             )
-            for tc in message.tool_calls:
+            for c in ordered:
                 try:
-                    args = json.loads(tc.function.arguments or "{}")
+                    args = json.loads(c["arguments"] or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                print(f"  → [A2A] {tc.function.name} {json.dumps(args, ensure_ascii=False)}")
-                result = await self._dispatch(tc.function.name, args)
+                print(f"  → [A2A] {c['name']} {json.dumps(args, ensure_ascii=False)}")
+                yield {"type": "step", "text": STEP_TEXT.get(c["name"], "正在调用智能体")}
+                result = await self._dispatch(c["name"], args)
+                for trace in self.call_trace[sent:]:
+                    yield {"type": "trace", "trace": trace}
+                sent = len(self.call_trace)
+                board = board_for(c["name"], result)
+                if board:
+                    yield {"type": "board", **board}
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tc.id,
+                        "tool_call_id": c["id"],
                         "content": json.dumps(result, ensure_ascii=False, default=str)[:12000],
                     }
                 )
+            yield {"type": "step", "text": "正在整理结论"}
+        else:
+            answer = "（工具调用轮数已达上限，请把问题拆小一点再问）"
+            yield {"type": "delta", "text": answer}
 
-        return "（工具调用轮数已达上限，请把问题拆小一点再问）"
+        self.history = self.history + [
+            {"role": "user", "content": user_text},
+            {"role": "assistant", "content": answer},
+        ]
+        self.history = self.history[-12:]
+        history.log_conversation(HISTORY_DB, "assistant", answer, self.session_id)
+        yield {"type": "done", "answer": answer, "trace": list(self.call_trace)}
+
+    async def chat(self, user_text: str) -> str:
+        """非流式入口（命令行 / 旧接口用）：把流式事件收拢成最终回答"""
+        answer = ""
+        async for event in self.chat_stream(user_text):
+            if event["type"] == "done":
+                answer = event["answer"]
+        return answer
 
 
 # --------------------------------------------------------------------------- #

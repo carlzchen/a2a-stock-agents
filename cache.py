@@ -30,7 +30,7 @@ class Cache:
             client.ping()
             self._redis = client
             self._backend = "redis"
-            logger.info("缓存后端：Redis (%s)，TTL=%s 秒", url, ttl)
+            logger.info("缓存后端：Redis (%s)，TTL=%s 秒", url.rsplit("@", 1)[-1], ttl)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Redis 不可用（%s），降级为进程内缓存", exc)
 

@@ -4,6 +4,7 @@
   get_quotes      批量行情快照
   get_kline       日 K 线（复权口径等价于 A 股前复权）
   get_fundamentals 基本面（forward PE、市净率、市值）
+  resolve         中文名 / 代码 -> 美股代码
 
 数据源：Yahoo Finance（免费，延迟约 15~20 分钟，日线级别判断足够）
 """
@@ -47,6 +48,13 @@ CARD = AgentCard(
             description="取 forward PE、trailing PE、市净率、市值、所属行业",
             tags=["美股", "估值", "forwardPE"],
             examples=["AAPL"],
+        ),
+        AgentSkill(
+            id="resolve",
+            name="代码解析",
+            description="把中文名、拼音首字母或代码解析成美股代码",
+            tags=["美股", "搜索"],
+            examples=["英伟达", "台积电"],
         ),
     ],
 )
@@ -113,9 +121,23 @@ async def skill_get_fundamentals(params: dict[str, Any], _message: Message) -> S
     )
 
 
+async def skill_resolve(params: dict[str, Any], _message: Message) -> SkillResult:
+    keyword = str(params.get("keyword") or params.get("symbol") or "").strip()
+    if not keyword:
+        return SkillResult.from_data("error", {"error": "keyword 不能为空"})
+    market = get_us_market()
+    found = await asyncio.to_thread(market.resolve, keyword)
+    return SkillResult.from_data(
+        "us_resolve",
+        {"keyword": keyword, "matches": found},
+        text="解析结果：" + (", ".join(f"{m['name']}={m['symbol']}" for m in found) or "未找到"),
+    )
+
+
 SERVICE = A2AService(
     CARD,
     {
+        "resolve": skill_resolve,
         "get_quotes": skill_get_quotes,
         "get_kline": skill_get_kline,
         "get_fundamentals": skill_get_fundamentals,
