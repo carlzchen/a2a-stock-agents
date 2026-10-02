@@ -20,7 +20,7 @@ from typing import Any
 
 import requests
 
-from cache import get_cache
+from cache import get_cache, kline_ttl
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 QUOTE_TTL = 60  # 行情快照只缓存 60 秒，避免拿到过期价格
-KLINE_TTL = None  # K 线用全局 3 天缓存
+# K 线的 TTL 看交易时段：盘中 2 分钟，休市缓存到下次开盘（最长 3 天），见 cache.kline_ttl
 
 
 def _session() -> requests.Session:
@@ -341,7 +341,7 @@ class CnMarketData:
                     "rows": rows,
                     "source": source,
                 }
-                cache.set(key, payload, ttl=KLINE_TTL)
+                cache.set(key, payload, ttl=kline_ttl("cn"))
                 return payload
 
         raise RuntimeError(f"所有 A 股 K 线数据源均不可用：{last_error}")

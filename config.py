@@ -50,7 +50,7 @@ SERVICE_URLS = {
 
 # ---------------- 缓存与记录 ----------------
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
-# 用户要求：查询结果缓存 3 天
+# 用户要求：查询结果缓存 3 天（日 K 线盘中例外，只缓存 2 分钟，见 cache.kline_ttl）
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", str(3 * 24 * 3600)))
 HISTORY_DB = os.getenv("HISTORY_DB", str(ROOT / "history.db"))
 # 看板画图取的日 K 根数。对话里取数也用这个数，这样两边命中同一份缓存：

@@ -22,7 +22,7 @@ from typing import Any
 import requests
 import yfinance as yf
 
-from cache import get_cache
+from cache import get_cache, kline_ttl
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ UA = (
 
 QUOTE_TTL = 60
 INFO_TTL = 24 * 3600
-KLINE_TTL = None  # 走全局 3 天缓存
+# K 线的 TTL 看交易时段：盘中 2 分钟，休市缓存到下次开盘（最长 3 天），见 cache.kline_ttl
 
 MAG7 = ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA"]
 
@@ -401,7 +401,9 @@ class UsMarketData:
                 if not payload.get("rows"):
                     continue
                 series[sym] = payload
-                cache.set(cache.make_key("us", "kline", sym, days), payload, ttl=KLINE_TTL)
+                # 港股（0700.HK / ^HSI）也走这里，但交易时段跟美股不一样
+                hours = "hk" if sym.endswith(".HK") or sym == "^HSI" else "us"
+                cache.set(cache.make_key("us", "kline", sym, days), payload, ttl=kline_ttl(hours))
             if part:
                 self.last_kline_source = source
             missing = [s for s in missing if s not in series]
