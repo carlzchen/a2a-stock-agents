@@ -556,7 +556,7 @@ function renderSide() {
   $('#side').classList.toggle('picking', state.picking);
   $('#btn-pick').textContent = state.picking ? '取消' : '对比';
   $('#pick-bar').hidden = !state.picking;
-  $('#pick-count').textContent = `已选 ${state.picked.length} 只（最多 ${MAX_COMPARE} 只）`;
+  $('#pick-count').textContent = `已选 ${state.picked.length} / ${MAX_COMPARE}`;
   $('#pick-go').disabled = state.picked.length < 2;
   markActive();
 }

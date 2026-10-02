@@ -200,6 +200,8 @@ body.chat-hidden .chat { display: none; }
   position: sticky; bottom: 0; background: var(--panel); font-size: 12px; color: var(--muted);
 }
 .pick-bar .btn { margin-left: auto; }
+.pick-bar > * { white-space: nowrap; flex: none; }
+.pick-bar .btn:disabled { opacity: .4; cursor: not-allowed; }
 
 /* ------------------------------------------------------------ 中间：看板 */
 .board { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; background: var(--panel); scrollbar-width: thin; }
