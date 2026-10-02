@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 from openai import AsyncOpenAI
 
 import history
+import userdb
 from a2a_client import A2AClient, A2AError, artifact_data, artifact_text, task_state
 from a2a_protocol import new_id
 from config import (
@@ -40,6 +41,7 @@ from config import (
     WATCHLIST_US,
     named_pool,
 )
+from markets import INDEX_ALIASES, canon, cn_symbol, display_code, known_name, market_of, remember_name, service_of
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s", datefmt="%H:%M:%S")
 for _noisy in ("httpx", "httpx2", "httpcore", "urllib3", "openai"):
@@ -48,26 +50,34 @@ logger = logging.getLogger("client")
 
 MAX_TOOL_ROUNDS = 8
 
-SYSTEM_PROMPT = f"""你是一个股票分析编排助手（Client 智能体）。你自己不取数据、不算指标，
+_PROMPT_HEAD = """你是一个股票分析编排助手（Client 智能体）。你自己不取数据、不算指标，
 而是通过 A2A 协议把任务委派给三个下游智能体（Service）：
 
-1) A股行情智能体
-   - get_quotes  ：批量取沪深股票行情（含换手率、量比、动态PE）
+1) A股行情智能体：沪深股票、场内 ETF、沪深指数
+   - get_quotes  ：批量取行情（含换手率、量比、动态PE）
    - get_kline   ：取日K线（前复权）
    - screen      ：在给定清单里按条件筛选（如量比>1.5、换手率3~10）
    - resolve     ：中文名/简拼 -> 代码
-2) 美股行情智能体（Yahoo，延迟约15分钟，日线级别足够）
+2) 美股行情智能体（Yahoo，延迟约15分钟，日线级别足够）：美股、美股 ETF、港股、海外指数
    - get_quotes / get_kline / get_fundamentals（forward PE）
-   - resolve     ：中文名 -> 美股代码
+   - resolve     ：中文名 -> 美股 / 港股代码
 3) 技术指标计算智能体（纯本地计算）
-   - calc_indicators ：BOLL / MA / RSI / 神奇九转
+   - calc_indicators ：BOLL / MA / RSI / MACD / 神奇九转
    - calculate       ：算术表达式
+
+代码写法：
+- A股 6 位数字，如 600519；ETF 也是 6 位，如 510300。
+- 指数必须带前缀：上证指数 sh000001、深证成指 sz399001、创业板指 sz399006、沪深300 sh000300。
+- 美股用代码，如 AAPL；海外指数：标普500 ^GSPC、纳斯达克 ^IXIC、道琼斯 ^DJI、恒生指数 ^HSI。
+- 港股用 4 位数字加 .HK，如腾讯控股 0700.HK、小米 1810.HK；港股和海外指数都用 get_us_market_data 取。
 
 工作方式：
 - 先取 K 线数据（工具会把数据暂存），再调 compute_indicators 算指标，最后用中文总结。
 - 计算指标前必须先取过对应标的的 K 线，否则会报"没有数据"。
 - 回答要具体：给出股票名、关键数值（收盘价、轨道价、RSI 数值、偏离百分比），不要空泛。
 - 涉及投资建议时要说明这只是技术面数据，不构成投资建议。
+- 用户想"对比 / 同时看 / 并排看"几只股票时，调用 open_compare，看板会并排打开它们的 K 线。
+- 用户想加自选、删自选时，调用 add_to_watchlist / remove_from_watchlist。
 
 回答的写法（用户多半在手机上看，也可能让手机念出来）：
 - 第一行先用一句不超过 40 个字的大白话给出结论，整句加粗、单独成行，不要加标题。
@@ -76,13 +86,29 @@ SYSTEM_PROMPT = f"""你是一个股票分析编排助手（Client 智能体）�
 - 用户的问题可能来自语音识别，会有同音错字（例如"毛台"是茅台、"英为达"是英伟达、"自悬谷"是自选股），按最可能的意思理解，不要纠结字面。
 - 始终用中文。需要调工具时直接调，调用之前不要输出任何文字。
 
+指标口径：BOLL(20,2) 用样本标准差；RSI(14) 用 Wilder 平滑；MACD(12,26,9) 柱 = (DIF-DEA)×2；神奇九转是收盘价与 4 根前比较的连续计数，连续 9 根成结构。
+"""
+
+
+def system_prompt(watch: list[dict[str, Any]]) -> str:
+    """系统提示 = 固定部分 + 这个账号当前的自选股"""
+
+    def group(market: str) -> str:
+        items = [w for w in watch if w["market"] == market]
+        return "、".join(f"{w.get('name') or w['symbol']}({display_code(market, w['symbol'])})" for w in items) or "（空）"
+
+    return (
+        _PROMPT_HEAD
+        + f"""
 常用股票池：
 - Mag7 / 科技七巨头：{", ".join(named_pool("mag7"))}
-- 美股自选：{", ".join(WATCHLIST_US)}
-- A股自选：{", ".join(WATCHLIST_CN)}
-
-指标口径：BOLL(20,2) 用样本标准差；RSI(14) 用 Wilder 平滑；神奇九转是收盘价与 4 根前比较的连续计数，连续 9 根成结构。
+- 用户的 A股自选：{group("cn")}
+- 用户的美股自选：{group("us")}
+- 用户的港股自选：{group("hk")}
+用户说"自选股"时指上面这三组的合集；某一组为空就如实说还没有加，不要自己编。
 """
+    )
+
 
 # --------------------------------------------------------------------------- #
 # 暴露给 LLM 的工具（每个工具背后就是一次 A2A 调用）
@@ -96,7 +122,8 @@ TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "codes": {"type": "array", "items": {"type": "string"}, "description": "A股代码，如 600519、000858"},
+                    "codes": {"type": "array", "items": {"type": "string"},
+                              "description": "A股代码，如 600519、510300；指数要带前缀，如 sh000001"},
                     "days": {"type": "integer", "description": "日K根数，默认120"},
                     "pool": {"type": "string", "description": "也可用股票池别名，如 自选股"},
                     "with_quotes": {"type": "boolean", "description": "是否同时取实时快照（量比/换手率）"},
@@ -108,13 +135,14 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_us_market_data",
-            "description": "通过 A2A 调用【美股行情智能体】获取美股日K线并存档，供后续计算指标使用",
+            "description": "通过 A2A 调用【美股行情智能体】获取美股 / 港股 / 海外指数的日K线并存档，供后续计算指标使用",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbols": {"type": "array", "items": {"type": "string"}, "description": "美股代码，如 AAPL、NVDA"},
+                    "symbols": {"type": "array", "items": {"type": "string"},
+                                "description": "美股代码如 AAPL；港股如 0700.HK；指数如 ^GSPC"},
                     "days": {"type": "integer", "description": "日K根数，默认120"},
-                    "pool": {"type": "string", "description": "股票池别名，如 mag7"},
+                    "pool": {"type": "string", "description": "股票池别名：mag7、美股自选、港股自选"},
                 },
             },
         },
@@ -166,7 +194,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "resolve_us_symbol",
-            "description": "通过 A2A 调用【美股行情智能体】把中文名解析成美股代码（不确定代码时再用）",
+            "description": "通过 A2A 调用【美股行情智能体】把中文名解析成美股 / 港股代码（不确定代码时再用）",
             "parameters": {
                 "type": "object",
                 "properties": {"keyword": {"type": "string"}},
@@ -178,7 +206,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "compute_indicators",
-            "description": "通过 A2A 调用【技术指标计算智能体】对已取过K线的标的计算 BOLL / MA / RSI / 神奇九转，"
+            "description": "通过 A2A 调用【技术指标计算智能体】对已取过K线的标的计算 BOLL / MA / RSI / MACD / 神奇九转，"
             "并返回触轨、超买超卖、九转成结构的清单",
             "parameters": {
                 "type": "object",
@@ -186,11 +214,50 @@ TOOLS: list[dict[str, Any]] = [
                     "symbols": {"type": "array", "items": {"type": "string"}, "description": "要计算的标的代码，必须是已经取过K线的"},
                     "indicators": {
                         "type": "array",
-                        "items": {"type": "string", "enum": ["boll", "ma", "rsi", "td"]},
+                        "items": {"type": "string", "enum": ["boll", "ma", "rsi", "td", "macd"]},
                         "description": "要计算的指标，默认全部",
                     },
                 },
                 "required": ["symbols"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_compare",
+            "description": "让页面看板并排打开 2~4 只股票的 K 线做对比。用户说对比、同时看、并排看几只股票时调用",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbols": {"type": "array", "items": {"type": "string"},
+                                "description": "代码或名称，2~4 个，如 [\"NVDA\", \"TSM\"] 或 [\"600519\", \"000858\"]"},
+                },
+                "required": ["symbols"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_to_watchlist",
+            "description": "把一只股票 / ETF / 指数加入用户的自选股",
+            "parameters": {
+                "type": "object",
+                "properties": {"keyword": {"type": "string", "description": "名称或代码，如 英伟达、600519、0700.HK"}},
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_from_watchlist",
+            "description": "把一只股票从用户的自选股里删掉",
+            "parameters": {
+                "type": "object",
+                "properties": {"keyword": {"type": "string", "description": "名称或代码"}},
+                "required": ["keyword"],
             },
         },
     },
@@ -219,6 +286,9 @@ STEP_TEXT = {
     "screen_cn_watchlist": "正在筛选自选股",
     "resolve_cn_code": "正在查股票代码",
     "resolve_us_symbol": "正在查美股代码",
+    "open_compare": "正在打开对比",
+    "add_to_watchlist": "正在加入自选",
+    "remove_from_watchlist": "正在移出自选",
     "compute_indicators": "正在计算技术指标",
     "calculate": "正在计算",
 }
@@ -233,37 +303,27 @@ _FILLERS = re.compile(
 _NOT_TICKERS = {"MA", "RSI", "BOLL", "PE", "TD", "K", "A", "KDJ", "MACD", "ETF", "MAG", "AI", "OK"}
 
 
-def _market_of(symbol: Any) -> str:
-    return "cn" if re.fullmatch(r"(sh|sz|bj)?\d{6}", str(symbol).lower()) else "us"
-
-
-def _plain(symbol: Any) -> str:
-    """SH600519 / sh600519 -> 600519；美股代码原样大写"""
-    text = str(symbol or "").upper()
-    return text[2:] if re.fullmatch(r"(SH|SZ|BJ)\d{6}", text) else text
-
-
 def board_for(tool: str, result: dict[str, Any]) -> dict[str, Any] | None:
-    """工具结果 -> 看板指令。单只股票开 K 线图，多只开列表 / 指标对比"""
+    """工具结果 -> 看板指令。单只股票开 K 线，多只开列表 / 指标对比"""
     if not result.get("ok"):
         return None
 
     if tool == "get_cn_market_data":
-        codes = [_plain(s) for s in result.get("stored") or []]
+        symbols = [canon("cn", s)[1] for s in result.get("stored") or []]
         quotes = result.get("quotes") or []
-        if len(codes) == 1:
-            return {"view": "stock", "market": "cn", "symbol": codes[0], "name": (quotes or [{}])[0].get("name")}
-        items = [{**q, "symbol": q.get("code"), "market": "cn"} for q in quotes] or [
-            {"symbol": c, "market": "cn"} for c in codes
-        ]
+        if len(symbols) == 1:
+            return {"view": "stock", "market": "cn", "symbol": symbols[0], "name": (quotes or [{}])[0].get("name")}
+        items = [{**q, "market": "cn"} for q in quotes] or [{"symbol": sym, "market": "cn"} for sym in symbols]
         return {"view": "table", "kind": "quotes", "title": "A 股行情", "items": items, "fill": not quotes}
 
     if tool == "get_us_market_data":
-        symbols = [str(s).upper() for s in result.get("stored") or []]
-        if len(symbols) == 1:
-            return {"view": "stock", "market": "us", "symbol": symbols[0], "name": US_CN_NAMES.get(symbols[0])}
-        items = [{"symbol": s, "market": "us", "name": US_CN_NAMES.get(s) or s} for s in symbols]
-        return {"view": "table", "kind": "quotes", "title": "美股行情", "items": items, "fill": True}
+        pairs = [canon(None, s) for s in result.get("stored") or []]
+        if len(pairs) == 1:
+            market, symbol = pairs[0]
+            return {"view": "stock", "market": market, "symbol": symbol, "name": known_name(market, symbol)}
+        items = [{"symbol": sym, "market": mkt, "name": known_name(mkt, sym) or sym} for mkt, sym in pairs]
+        title = "港股行情" if pairs and all(m == "hk" for m, _ in pairs) else "美股行情"
+        return {"view": "table", "kind": "quotes", "title": title, "items": items, "fill": True}
 
     if tool == "compute_indicators":
         rows = [r for r in result.get("results") or [] if not r.get("error")]
@@ -271,12 +331,11 @@ def board_for(tool: str, result: dict[str, Any]) -> dict[str, Any] | None:
             return None  # 单只股票的 K 线图在取数那一步已经打开了
         items = []
         for r in rows:
-            symbol = _plain(r.get("symbol"))
-            market = _market_of(symbol)
+            market, symbol = canon(None, r.get("symbol"))
             name = r.get("name")
-            if market == "us" and (not name or str(name).upper() == symbol):
-                name = US_CN_NAMES.get(symbol) or symbol
-            boll, rsi, td = r.get("boll") or {}, r.get("rsi") or {}, r.get("td") or {}
+            if market != "cn" and (not name or str(name).upper() == symbol):
+                name = known_name(market, symbol) or symbol
+            boll, rsi, td, macd = r.get("boll") or {}, r.get("rsi") or {}, r.get("td") or {}, r.get("macd") or {}
             items.append(
                 {
                     "symbol": symbol,
@@ -292,24 +351,25 @@ def board_for(tool: str, result: dict[str, Any]) -> dict[str, Any] | None:
                     "td_label": td.get("label"),
                     "td_count": td.get("count"),
                     "td_direction": td.get("direction"),
+                    "macd_cross": macd.get("cross"),
                     "above_ma20": (r.get("ma") or {}).get("above_ma20"),
                 }
             )
         return {"view": "table", "kind": "indicators", "title": "技术指标对比", "items": items}
 
     if tool == "screen_cn_watchlist":
-        items = [{**m, "symbol": m.get("code"), "market": "cn"} for m in result.get("matched") or []]
+        items = [{**m, "market": "cn"} for m in result.get("matched") or []]
         title = f"筛选结果：{result.get('scanned')} 只里命中 {result.get('matched_count')} 只"
         return {"view": "table", "kind": "quotes", "title": title, "items": items}
 
     if tool == "get_us_fundamentals":
-        items = [
-            {**f, "market": "us", "name": US_CN_NAMES.get(str(f.get("symbol")).upper()) or f.get("name")}
-            for f in result.get("fundamentals") or []
-        ]
+        items = []
+        for f in result.get("fundamentals") or []:
+            market, symbol = canon(None, f.get("symbol"))
+            items.append({**f, "market": market, "symbol": symbol, "name": known_name(market, symbol) or f.get("name")})
         if len(items) == 1:  # 只问了一只，K 线图比一行的表格有用
-            return {"view": "stock", "market": "us", "symbol": items[0].get("symbol"), "name": items[0].get("name")}
-        return {"view": "table", "kind": "fundamentals", "title": "美股基本面", "items": items}
+            return {"view": "stock", "market": items[0]["market"], "symbol": items[0]["symbol"], "name": items[0]["name"]}
+        return {"view": "table", "kind": "fundamentals", "title": "基本面", "items": items}
 
     return None
 
@@ -318,9 +378,11 @@ def board_for(tool: str, result: dict[str, Any]) -> dict[str, Any] | None:
 # 编排智能体
 # --------------------------------------------------------------------------- #
 class OrchestratorClient:
-    def __init__(self, session_id: str | None = None, use_stream: bool = True) -> None:
+    def __init__(self, session_id: str | None = None, use_stream: bool = True, username: str | None = None) -> None:
         self.session_id = session_id or new_id("sess-")
         self.use_stream = use_stream
+        self.username = username              # 网页登录的账号；命令行下为 None
+        self.pending: list[dict[str, Any]] = []  # 工具想让页面做的事（开对比、刷新自选），由 chat_stream 推给前端
         self.clients: dict[str, A2AClient] = {
             "cn_market": A2AClient(CN_MARKET_URL, self.session_id),
             "us_market": A2AClient(US_MARKET_URL, self.session_id),
@@ -450,6 +512,26 @@ class OrchestratorClient:
         except Exception as exc:  # noqa: BLE001
             logger.debug("记录 A2A 调用失败：%s", exc)
 
+    # ---------------- 自选股 ----------------
+    def watch(self) -> list[dict[str, Any]]:
+        """当前账号的自选股；命令行下没有账号，退回 .env 里的清单"""
+        if self.username:
+            return userdb.list_watch(HISTORY_DB, self.username)
+        fallback = [("cn", code) for code in WATCHLIST_CN] + [("us", sym) for sym in WATCHLIST_US]
+        out = []
+        for market, raw in fallback:
+            market, symbol = canon(market, raw)
+            out.append({"market": market, "symbol": symbol, "name": known_name(market, symbol)})
+        return out
+
+    def _pool(self, name: str) -> list[str]:
+        """股票池别名 -> 代码清单"""
+        key = (name or "").strip().lower()
+        by_market = {"自选股": "cn", "自选": "cn", "a股自选": "cn", "美股自选": "us", "港股自选": "hk"}
+        if key in by_market:
+            return [w["symbol"] for w in self.watch() if w["market"] == by_market[key]]
+        return named_pool(name)
+
     # ---------------- 工具实现 ----------------
     def _remember_dataset(self, symbol: Any, name: Any, rows: list[dict[str, Any]]) -> None:
         """把取到的 K 线暂存到本地登记表，键统一大写，避免大小写不一致"""
@@ -461,9 +543,9 @@ class OrchestratorClient:
     async def _tool_get_cn_market_data(self, args: dict[str, Any]) -> dict[str, Any]:
         codes = list(args.get("codes") or [])
         if args.get("pool") and not codes:
-            codes = named_pool(args["pool"])
+            codes = self._pool(args["pool"])
         if not codes:
-            return {"ok": False, "error": "缺少 codes"}
+            return {"ok": False, "error": "缺少 codes（如果是想查自选股：用户的 A 股自选是空的）"}
         days = max(int(args.get("days") or 0), BOARD_DAYS)
 
         task = await self.call("cn_market", "get_kline", {"codes": codes, "days": days}, show_progress=True)
@@ -472,7 +554,10 @@ class OrchestratorClient:
         for item in payload.get("series") or []:
             if item.get("rows"):
                 self._remember_dataset(item["symbol"], item.get("name"), item["rows"])
-                self._remember_dataset(item.get("code"), item.get("name"), item["rows"])
+                # 6 位代码也登记一份，方便 LLM 直接用 600519 来算指标；
+                # 指数除外：sh000001（上证指数）的 000001 会和平安银行撞车
+                if cn_symbol(item.get("code")) == item["symbol"]:
+                    self._remember_dataset(item.get("code"), item.get("name"), item["rows"])
                 stored.append(item["symbol"])
 
         summary: dict[str, Any] = {
@@ -493,6 +578,7 @@ class OrchestratorClient:
                         self.datasets[key]["name"] = q.get("name") or self.datasets[key]["name"]
             summary["quotes"] = [
                 {
+                    "symbol": q["symbol"],
                     "code": q["code"],
                     "name": q["name"],
                     "price": q["price"],
@@ -508,9 +594,9 @@ class OrchestratorClient:
     async def _tool_get_us_market_data(self, args: dict[str, Any]) -> dict[str, Any]:
         symbols = list(args.get("symbols") or [])
         if args.get("pool") and not symbols:
-            symbols = named_pool(args["pool"])
+            symbols = self._pool(args["pool"])
         if not symbols:
-            return {"ok": False, "error": "缺少 symbols"}
+            return {"ok": False, "error": "缺少 symbols（如果是想查自选股：用户这一组自选是空的）"}
         days = max(int(args.get("days") or 0), BOARD_DAYS)
 
         task = await self.call("us_market", "get_kline", {"symbols": symbols, "days": days}, show_progress=True)
@@ -518,7 +604,8 @@ class OrchestratorClient:
         stored: list[str] = []
         for sym, item in (payload.get("series") or {}).items():
             if item.get("rows"):
-                self._remember_dataset(sym, item.get("name"), item["rows"])
+                name = known_name(market_of(sym), sym.upper()) or item.get("name")
+                self._remember_dataset(sym, name, item["rows"])
                 stored.append(sym)
         return {
             "ok": bool(stored),
@@ -549,9 +636,10 @@ class OrchestratorClient:
         }
 
     async def _tool_screen_cn_watchlist(self, args: dict[str, Any]) -> dict[str, Any]:
-        params: dict[str, Any] = {"filters": args.get("filters") or {}}
-        if args.get("codes"):
-            params["codes"] = args["codes"]
+        codes = args.get("codes") or self._pool("自选股")
+        if not codes:
+            return {"ok": False, "error": "用户的 A 股自选是空的，没有可筛选的清单"}
+        params: dict[str, Any] = {"filters": args.get("filters") or {}, "codes": codes}
         task = await self.call("cn_market", "screen", params, show_progress=True)
         data = artifact_data(task)
         return {
@@ -560,6 +648,7 @@ class OrchestratorClient:
             "matched_count": data.get("matched_count"),
             "matched": [
                 {
+                    "symbol": m.get("symbol"),
                     "code": m.get("code"),
                     "name": m.get("name"),
                     "price": m.get("price"),
@@ -626,6 +715,7 @@ class OrchestratorClient:
                     },
                     "ma": item.get("ma"),
                     "rsi": item.get("rsi"),
+                    "macd": item.get("macd"),
                     "td": item.get("td"),
                     "signals": item.get("signals"),
                 }
@@ -643,6 +733,52 @@ class OrchestratorClient:
         data = artifact_data(task)
         return {"ok": "error" not in data, **data}
 
+    async def _tool_open_compare(self, args: dict[str, Any]) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        missing: list[str] = []
+        for raw in list(args.get("symbols") or [])[:4]:
+            found = await self.locate(str(raw))
+            if found and not any(i["symbol"] == found["symbol"] for i in items):
+                items.append(found)
+            elif not found:
+                missing.append(str(raw))
+        if len(items) < 2:
+            return {"ok": False, "error": f"至少要 2 只能识别的股票才能对比，没认出来的：{missing}"}
+        self.pending.append({"type": "board", "view": "compare", "items": items})
+        return {"ok": True, "opened": [f"{i['name']}({i['symbol']})" for i in items], "missing": missing,
+                "note": "看板已并排打开这几只的 K 线"}
+
+    async def _tool_add_to_watchlist(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.username:
+            return {"ok": False, "error": "当前没有登录账号，无法保存自选"}
+        found = await self.locate(str(args.get("keyword") or ""))
+        if not found:
+            return {"ok": False, "error": f"没有找到「{args.get('keyword')}」对应的股票"}
+        await asyncio.to_thread(
+            userdb.add_watch, HISTORY_DB, self.username, found["market"], found["symbol"], found["name"]
+        )
+        self.pending.append({"type": "watchlist"})
+        return {"ok": True, "added": found}
+
+    async def _tool_remove_from_watchlist(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.username:
+            return {"ok": False, "error": "当前没有登录账号"}
+        keyword = str(args.get("keyword") or "").strip()
+        target = None
+        for item in self.watch():
+            code = display_code(item["market"], item["symbol"])
+            if keyword and (keyword in (item.get("name") or "") or keyword.upper() in (item["symbol"].upper(), code.upper())):
+                target = item
+                break
+        if target is None:
+            found = await self.locate(keyword)
+            target = next((w for w in self.watch() if found and w["symbol"] == found["symbol"]), None)
+        if target is None:
+            return {"ok": False, "error": f"自选里没有「{keyword}」"}
+        await asyncio.to_thread(userdb.remove_watch, HISTORY_DB, self.username, target["market"], target["symbol"])
+        self.pending.append({"type": "watchlist"})
+        return {"ok": True, "removed": target}
+
     async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         handler = {
             "get_cn_market_data": self._tool_get_cn_market_data,
@@ -653,6 +789,9 @@ class OrchestratorClient:
             "resolve_us_symbol": self._tool_resolve_us_symbol,
             "compute_indicators": self._tool_compute_indicators,
             "calculate": self._tool_calculate,
+            "open_compare": self._tool_open_compare,
+            "add_to_watchlist": self._tool_add_to_watchlist,
+            "remove_from_watchlist": self._tool_remove_from_watchlist,
         }.get(name)
         if handler is None:
             return {"ok": False, "error": f"未知工具 {name}"}
@@ -675,6 +814,49 @@ class OrchestratorClient:
             return []
         return artifact_data(task).get("matches") or []
 
+    @staticmethod
+    def _hit(market: str, symbol: str, name: str | None) -> dict[str, Any]:
+        market, symbol = canon(market, symbol)
+        name = known_name(market, symbol) or name or symbol
+        remember_name(market, symbol, name)
+        return {"market": market, "symbol": symbol, "name": name}
+
+    async def locate(self, keyword: str) -> dict[str, Any] | None:
+        """名称或代码 -> 一只确定的股票 / ETF / 指数；找不到返回 None"""
+        kw = (keyword or "").strip()
+        if not kw:
+            return None
+        if kw in INDEX_ALIASES:
+            return self._hit(*INDEX_ALIASES[kw], kw)
+        if kw in US_ALIASES:
+            return self._hit("us", US_ALIASES[kw], kw)
+        if kw.startswith("^") or re.fullmatch(r"\d{4,5}\.HK", kw, re.I):
+            return self._hit(market_of(kw), kw, None)
+
+        symbol = cn_symbol(kw)
+        if symbol:
+            found = await self._search("cn_market", symbol)
+            return self._hit("cn", symbol, found[0]["name"]) if found else None
+
+        if re.fullmatch(r"[A-Za-z][A-Za-z.\-]{0,5}", kw):
+            ticker = kw.upper()
+            if ticker in _NOT_TICKERS:
+                return None
+            for m in await self._search("us_market", ticker):
+                if m["symbol"] == ticker:
+                    return self._hit("us", ticker, m["name"])
+            return None
+
+        # 中文名：A 股和美股 / 港股一起搜。名字完全一样的最优先；其次是正股
+        # （"腾讯"应该是腾讯控股，而不是名字里带腾讯的指数或 ETF）；同分的保持数据源给的顺序
+        cn, us = await asyncio.gather(self._search("cn_market", kw), self._search("us_market", kw))
+        found = [{**m, "market": "cn"} for m in cn] + us
+        found = [m for m in found if kw in m["name"]]
+        if not found:
+            return None
+        best = max(found, key=lambda m: (m["name"] == kw) * 2 + str(m.get("kind", "")).startswith("GP"))
+        return self._hit(best.get("market", "us"), best["symbol"], best["name"])
+
     async def quick_focus(self, text: str) -> dict[str, Any] | None:
         """不经 LLM，直接判断这句话是不是在点名某一只股票。
 
@@ -683,47 +865,41 @@ class OrchestratorClient:
         raw = (text or "").strip()
         if not raw or len(raw) > 40:
             return None
+        if re.search(r"对比|比较|并排|加到自选|加入自选|加自选|删掉|删除|移除|自选", raw):
+            return None  # 这些要 LLM 调工具，不是单纯看一只股票
 
-        # 1) 句子里出现了美股中文叫法（只认恰好一只，多只说明是在做比较）
-        hits = {sym: alias for alias, sym in US_ALIASES.items() if alias in raw}
+        # 1) 句子里出现了指数或美股的中文叫法（只认恰好一只，多只说明是在做比较）
+        hits: dict[tuple[str, str], str] = {}
+        rest = raw
+        for alias in sorted(INDEX_ALIASES, key=len, reverse=True):
+            if alias in rest:
+                hits[INDEX_ALIASES[alias]] = alias
+                rest = rest.replace(alias, " ")  # "标普500" 命中后不再让 "标普" 重复命中
+        for alias, sym in US_ALIASES.items():
+            if alias in rest:
+                hits[("us", sym)] = alias
         if len(hits) == 1:
-            sym, alias = next(iter(hits.items()))
-            return {"market": "us", "symbol": sym, "name": US_CN_NAMES.get(sym, alias)}
+            (market, symbol), alias = next(iter(hits.items()))
+            return self._hit(market, symbol, alias)
         if len(hits) > 1:
             return None
 
         # 2) 句子里恰好有一个 6 位数字代码
         codes = set(re.findall(r"(?<!\d)\d{6}(?!\d)", raw))
         if len(codes) == 1:
-            code = next(iter(codes))
-            found = await self._search("cn_market", code)
-            if found:
-                return {"market": "cn", "symbol": found[0]["code"], "name": found[0]["name"]}
-            return None
+            return await self.locate(next(iter(codes)))
         if codes:
             return None
 
         # 3) 去掉口头语后只剩一个短词：当作股票名去搜
         core = _FILLERS.sub("", raw)
         if re.fullmatch(r"[A-Za-z]{1,5}", core):
-            symbol = core.upper()
-            if symbol in _NOT_TICKERS:
-                return None
-            for m in await self._search("us_market", symbol):
-                if m["symbol"] == symbol:
-                    return {"market": "us", "symbol": symbol, "name": US_CN_NAMES.get(symbol) or m["name"]}
+            return await self.locate(core)
+        if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9]{2,10}", core) or not re.search(r"[\u4e00-\u9fff]", core):
             return None
-        if not re.fullmatch(r"[\u4e00-\u9fff]{2,8}", core):
+        if re.search(r"[哪谁啥么吗和与跟比或还及各几多少]|筛选|巨头|市场", core):
             return None
-        if re.search(r"[哪谁啥么吗和与跟比或还及各几多少]|自选|筛选|巨头|大盘|市场", core):
-            return None
-        for m in await self._search("cn_market", core):
-            if core in m["name"]:
-                return {"market": "cn", "symbol": m["code"], "name": m["name"]}
-        for m in await self._search("us_market", core):
-            if core in m["name"]:
-                return {"market": "us", "symbol": m["symbol"], "name": m["name"]}
-        return None
+        return await self.locate(core)
 
     # ---------------- 主对话循环 ----------------
     async def chat_stream(self, user_text: str) -> AsyncIterator[dict[str, Any]]:
@@ -747,8 +923,9 @@ class OrchestratorClient:
             yield {"type": "trace", "trace": trace}
         sent = len(self.call_trace)
 
+        watch = await asyncio.to_thread(self.watch)
         messages: list[dict[str, Any]] = (
-            [{"role": "system", "content": SYSTEM_PROMPT}]
+            [{"role": "system", "content": system_prompt(watch)}]
             + self.history
             + [{"role": "user", "content": user_text}]
         )
@@ -758,7 +935,7 @@ class OrchestratorClient:
                 {
                     "role": "system",
                     "content": f"系统已识别用户提到的标的：{focus['name']}（代码 {focus['symbol']}，"
-                    f"{'A股' if focus['market'] == 'cn' else '美股'}），不必再解析代码。",
+                    f"{ {'cn': 'A股', 'us': '美股', 'hk': '港股'}[focus['market']] }），不必再解析代码。",
                 }
             )
 
@@ -821,6 +998,9 @@ class OrchestratorClient:
                 board = board_for(c["name"], result)
                 if board:
                     yield {"type": "board", **board}
+                for event in self.pending:  # 工具让页面做的事：开对比、刷新自选
+                    yield event
+                self.pending = []
                 messages.append(
                     {
                         "role": "tool",

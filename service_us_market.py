@@ -52,9 +52,9 @@ CARD = AgentCard(
         AgentSkill(
             id="resolve",
             name="代码解析",
-            description="把中文名、拼音首字母或代码解析成美股代码",
-            tags=["美股", "搜索"],
-            examples=["英伟达", "台积电"],
+            description="把中文名、拼音首字母或代码解析成美股 / 港股代码（港股形如 0700.HK）",
+            tags=["美股", "港股", "搜索"],
+            examples=["英伟达", "腾讯控股"],
         ),
     ],
 )

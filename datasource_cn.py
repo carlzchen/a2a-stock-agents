@@ -67,9 +67,9 @@ def normalize_code(raw: str) -> str | None:
     if text[:2] in ("sh", "sz", "bj") and text[2:].isdigit():
         return text
     if text.isdigit() and len(text) == 6:
-        if text[0] == "6" or text[0] == "9":
+        if text[0] in ("6", "9", "5"):   # 5 开头是沪市 ETF
             return f"sh{text}"
-        if text[0] in ("0", "2", "3"):
+        if text[0] in ("0", "2", "3", "1"):   # 1 开头是深市 ETF
             return f"sz{text}"
         if text[0] in ("4", "8"):
             return f"bj{text}"
@@ -446,7 +446,7 @@ class CnMarketData:
             try:
                 quote = self.get_quotes([direct])
                 if quote:
-                    return [{"symbol": direct, "code": quote[0]["code"], "name": quote[0]["name"]}]
+                    return [{"symbol": direct, "code": quote[0]["code"], "name": quote[0]["name"], "kind": ""}]
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -468,7 +468,9 @@ class CnMarketData:
                 market, code, name = parts[0], parts[1], parts[2]
                 if market not in ("sh", "sz", "bj"):
                     continue
-                out.append({"symbol": f"{market}{code}", "code": code, "name": _unescape(name)})
+                # kind：GP-A 股票 / ZS 指数 / ETF …，页面上用来打标签
+                kind = parts[4] if len(parts) > 4 else ""
+                out.append({"symbol": f"{market}{code}", "code": code, "name": _unescape(name), "kind": kind})
                 if len(out) >= limit:
                     break
             return out

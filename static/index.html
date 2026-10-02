@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="看盘台" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="theme-color" content="#f4f5f7" id="theme-color" />
+  <meta name="theme-color" content="#ffffff" id="theme-color" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=__V__" />
   <link rel="apple-touch-icon" href="/static/icon-180.png?v=__V__" />
   <script>
@@ -18,53 +18,74 @@
       var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
       document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     })();
+    window.__USER__ = __USER_JSON__;
   </script>
   <link rel="stylesheet" href="/static/style.css?v=__V__" />
 </head>
-<body>
+<body data-page="board">
   <div class="app">
     <header class="topbar">
       <div class="brand">
-        <img class="logo" src="/static/icon.svg?v=__V__" alt="" width="32" height="32" />
-        <div class="brand-text">
-          <span class="brand-name">看盘台</span>
-          <span class="brand-sub">A2A 多智能体</span>
-        </div>
+        <img class="logo" src="/static/icon.svg?v=__V__" alt="" width="26" height="26" />
+        <span class="brand-name">看盘台</span>
+        <span class="brand-sub">A2A 多智能体</span>
       </div>
-
-      <div class="search" id="search-box">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="search" type="search" placeholder="搜股票：名称 / 代码" autocomplete="off" spellcheck="false" />
-        <div class="search-pop" id="search-pop" hidden></div>
+      <div class="seg page-seg only-mobile" id="page-seg">
+        <button type="button" data-page="watch">自选</button>
+        <button type="button" data-page="board">行情</button>
       </div>
-
       <div class="top-actions">
-        <button class="icon-btn" id="btn-tts" type="button" aria-pressed="false" title="朗读回答">
+        <button class="icon-btn" id="btn-tts" type="button" aria-pressed="false" title="朗读回答的第一句">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5H4Z"/><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>
           <span class="icon-label">朗读</span>
         </button>
-        <button class="icon-btn" id="btn-theme" type="button" title="深色 / 浅色">
+        <button class="icon-btn only-desktop" id="btn-theme" type="button" title="深色 / 浅色">
           <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/></svg>
           <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>
         </button>
-        <button class="icon-btn" id="btn-tech" type="button" title="技术细节：A2A 智能体与调用链路">
+        <button class="icon-btn only-desktop" id="btn-tech" type="button" title="技术细节：A2A 智能体与调用链路">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 7.5 11 16M16 7.5 13 16M8.5 6h7"/></svg>
         </button>
+        <button class="icon-btn only-desktop" id="btn-chat" type="button" aria-pressed="true" title="显示 / 收起对话栏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M15 4.5v15"/></svg>
+        </button>
+        <button class="user-btn" id="btn-user" type="button"></button>
+        <div class="user-pop" id="user-pop" hidden>
+          <div class="who" id="user-who"></div>
+          <button type="button" class="only-mobile" id="menu-theme">切换深色 / 浅色</button>
+          <button type="button" class="only-mobile" id="menu-tech">技术细节</button>
+          <button type="button" id="btn-logout">退出登录</button>
+        </div>
       </div>
     </header>
 
-    <nav class="watch" aria-label="自选股">
-      <div class="seg" id="market-seg" role="tablist">
-        <button type="button" data-market="cn" role="tab">A股</button>
-        <button type="button" data-market="us" role="tab">美股</button>
-      </div>
-      <div class="watch-chips" id="watch-chips"></div>
-    </nav>
+    <div class="body">
+      <aside class="side" id="side">
+        <div class="search" id="search-box">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search" type="search" placeholder="搜名称或代码，点星号加自选" autocomplete="off" spellcheck="false" />
+          <div class="search-pop" id="search-pop" hidden></div>
+        </div>
+        <div class="side-scroll">
+          <section class="side-sec">
+            <div class="side-head"><span>大盘</span><button type="button" class="link-btn" id="btn-overview">概览</button></div>
+            <div id="index-list"></div>
+          </section>
+          <section class="side-sec" id="watch-sec">
+            <div class="side-head"><span>我的自选</span><button type="button" class="link-btn" id="btn-pick">对比</button></div>
+            <div id="watch-list"></div>
+            <div class="pick-bar" id="pick-bar" hidden>
+              <span id="pick-count"></span>
+              <button type="button" class="btn small primary" id="pick-go">开始对比</button>
+              <button type="button" class="link-btn" id="pick-cancel">取消</button>
+            </div>
+          </section>
+        </div>
+      </aside>
 
-    <main class="layout">
-      <section class="board" id="board">
+      <main class="board" id="board">
         <!-- 手机上把最新一条回答直接放在看板里，不用翻对话 -->
-        <section class="card insight" id="insight" hidden>
+        <section class="insight" id="insight" hidden>
           <div class="insight-head">
             <span class="insight-title">解读</span>
             <span class="insight-step" id="insight-step"></span>
@@ -76,44 +97,75 @@
 
         <div class="view" id="view-stock">
           <header class="stock-head" id="stock-head"></header>
-          <section class="card verdict" id="verdict"></section>
-          <section class="card chart-card">
-            <div class="chart-bar">
-              <div class="seg small" id="range-seg">
-                <button type="button" data-range="66">3个月</button>
-                <button type="button" data-range="130">半年</button>
-                <button type="button" data-range="250">1年</button>
-              </div>
-              <div class="toggles" id="layer-toggles">
-                <button type="button" class="tog" data-layer="boll">布林带</button>
-                <button type="button" class="tog" data-layer="ma">均线</button>
-                <button type="button" class="tog" data-layer="td">九转</button>
-              </div>
+          <div class="stats" id="stock-stats"></div>
+          <div class="signal" id="signal"></div>
+          <div class="chart-bar">
+            <div class="seg" id="period-seg">
+              <button type="button" data-period="day">日K</button>
+              <button type="button" data-period="week">周K</button>
+              <button type="button" data-period="month">月K</button>
             </div>
-            <div class="legend" id="legend"></div>
-            <div class="chart-wrap">
-              <div id="chart"></div>
-              <div class="chart-state" id="chart-state" hidden></div>
+            <div class="seg" id="range-seg">
+              <button type="button" data-range="66">3月</button>
+              <button type="button" data-range="130">半年</button>
+              <button type="button" data-range="250">1年</button>
+              <button type="button" data-range="0">全部</button>
             </div>
-          </section>
-          <details class="card metrics" id="metrics-box">
+            <span class="gap"></span>
+            <div class="toggles" id="layer-toggles" style="display:flex;gap:6px">
+              <button type="button" class="tog" data-layer="boll">布林</button>
+              <button type="button" class="tog" data-layer="ma">均线</button>
+              <button type="button" class="tog" data-layer="td">九转</button>
+            </div>
+            <div class="seg" id="sub-seg">
+              <button type="button" data-sub="rsi">RSI</button>
+              <button type="button" data-sub="macd">MACD</button>
+            </div>
+          </div>
+          <div class="legend" id="legend"></div>
+          <div class="chart-wrap">
+            <div id="chart"></div>
+            <div class="chart-state" id="chart-state" hidden></div>
+          </div>
+          <details class="metrics" id="metrics-box">
             <summary>详细数据</summary>
             <div class="metrics-grid" id="metrics"></div>
           </details>
         </div>
 
-        <div class="view" id="view-table" hidden>
-          <section class="card table-card">
-            <div class="table-head">
-              <h2 id="table-title"></h2>
-              <span class="muted">点一行看 K 线</span>
+        <div class="view" id="view-compare" hidden>
+          <div class="cmp-bar">
+            <span class="cmp-title" id="cmp-title">对比</span>
+            <div class="seg" id="cmp-mode">
+              <button type="button" data-mode="grid">并排 K 线</button>
+              <button type="button" data-mode="overlay">涨幅叠加</button>
             </div>
-            <div class="rows" id="rows"></div>
-          </section>
+            <div class="seg" id="cmp-range">
+              <button type="button" data-range="66">3月</button>
+              <button type="button" data-range="130">半年</button>
+              <button type="button" data-range="250">1年</button>
+            </div>
+            <span class="gap"></span>
+            <button type="button" class="link-btn" id="cmp-exit">退出对比</button>
+          </div>
+          <div class="cmp-grid" id="cmp-grid"></div>
+          <div class="cmp-overlay" id="cmp-overlay" hidden>
+            <div class="legend" id="cmp-legend"></div>
+            <div class="chart-wrap"><div class="fill" id="cmp-chart"></div></div>
+          </div>
         </div>
 
-        <p class="disclaimer">数据仅为技术面读数，美股行情延迟约 15 分钟，不构成投资建议。</p>
-      </section>
+        <div class="view" id="view-table" hidden>
+          <div class="table-head">
+            <h2 id="table-title"></h2>
+            <span class="muted">点一行看 K 线</span>
+            <button type="button" class="btn small" id="table-compare">并排对比前 4 只</button>
+          </div>
+          <div id="rows"></div>
+        </div>
+
+        <p class="disclaimer">数据仅为技术面读数，美股与港股行情延迟约 15 分钟，不构成投资建议。</p>
+      </main>
 
       <div class="chat-backdrop" id="chat-backdrop" hidden></div>
       <aside class="chat" id="chat">
@@ -128,13 +180,14 @@
           <button type="button" class="mic" id="mic" aria-label="语音输入">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
           </button>
-          <textarea id="input" rows="1" placeholder="说一句，或打字：看看茅台" enterkeyhint="send"></textarea>
+          <textarea id="input" rows="1" placeholder="说一句，或打字提问" enterkeyhint="send"></textarea>
           <button type="submit" class="send" id="send" aria-label="发送">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M6 11.5 12 5.5l6 6"/></svg>
+            <svg class="i-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M6 11.5 12 5.5l6 6"/></svg>
+            <svg class="i-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
           </button>
         </form>
       </aside>
-    </main>
+    </div>
   </div>
 
   <!-- 语音输入浮层 -->
@@ -160,7 +213,7 @@
     <p class="muted">页面本身是一个 A2A Client：用 LLM 理解问题，再通过 A2A 协议把取数和计算委派给下面三个 Service。</p>
     <h3>智能体（AgentCard 能力发现）</h3>
     <div class="agents" id="agents"><span class="muted">加载中…</span></div>
-    <h3 id="trace-title">最近一次调用链路</h3>
+    <h3>最近一次调用链路</h3>
     <div class="trace" id="trace"><span class="muted">还没有提问</span></div>
     <p class="muted attribution">K 线图使用 <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a> Lightweight Charts™（Apache-2.0）。</p>
   </dialog>
@@ -169,6 +222,9 @@
 
   <script src="/static/lightweight-charts.min.js?v=__V__"></script>
   <script src="/static/marked.min.js?v=__V__"></script>
+  <script src="/static/util.js?v=__V__"></script>
+  <script src="/static/chart.js?v=__V__"></script>
+  <script src="/static/voice.js?v=__V__"></script>
   <script src="/static/app.js?v=__V__"></script>
 </body>
 </html>

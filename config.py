@@ -56,17 +56,14 @@ HISTORY_DB = os.getenv("HISTORY_DB", str(ROOT / "history.db"))
 # 看板画图取的日 K 根数。对话里取数也用这个数，这样两边命中同一份缓存：
 # 看板秒开，而且图上的数字和回答里的数字一定对得上
 BOARD_DAYS = int(os.getenv("BOARD_DAYS", "320"))
+# 周 K / 月 K 由日 K 合成，需要更长的历史（A 股前复权接口最多给 640 根，指数和美股能给到 1500）
+LONG_DAYS = int(os.getenv("LONG_DAYS", "1500"))
 
 # ---------------- 自选股 ----------------
-# A 股自选（科技股为主，按需在 .env 里覆盖）
-WATCHLIST_CN = _split(
-    os.getenv(
-        "WATCHLIST_CN",
-        "600519,000858,300750,002594,002415,603501,688981,000725,002230,300308",
-    )
-)
-# 美股自选
-WATCHLIST_US = _split(os.getenv("WATCHLIST_US", "AAPL,MSFT,NVDA,GOOGL,AMZN,META,TSLA"))
+# 自选股现在按账号存在数据库里（见 userdb.py），页面上自己加。
+# 这两个变量只给命令行 Client（没有账号）当默认清单用，默认留空。
+WATCHLIST_CN = _split(os.getenv("WATCHLIST_CN", ""))
+WATCHLIST_US = _split(os.getenv("WATCHLIST_US", ""))
 
 # 常用股票池别名，供 Client 的自然语言解析使用
 NAMED_POOLS: dict[str, list[str]] = {
