@@ -2,14 +2,11 @@
 # 在服务器上执行：创建 swap -> 构建启动容器 -> 配置 nginx 反向代理 -> 自检
 # 幂等，可重复执行。
 #
-# 用法： BASIC_PASS='xxx' bash /opt/a2a/deploy/remote_setup.sh
+# 用法： bash /opt/a2a/deploy/remote_setup.sh
 
 set -euo pipefail
 
 APP_DIR="/opt/a2a"
-BASIC_USER="a2a"
-BASIC_PASS="${BASIC_PASS:?需要 BASIC_PASS 环境变量}"
-PUBLIC_IP="43.108.108.22"
 
 cd "$APP_DIR"
 
@@ -52,16 +49,6 @@ echo
 docker compose ps
 
 hr "4/5 配置 nginx 反向代理（新增站点，不改动原有配置）"
-if ! command -v openssl >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq openssl
-fi
-
-HASH="$(openssl passwd -apr1 "$BASIC_PASS")"
-printf '%s:%s\n' "$BASIC_USER" "$HASH" > /etc/nginx/.htpasswd-a2a
-chmod 640 /etc/nginx/.htpasswd-a2a
-chown root:www-data /etc/nginx/.htpasswd-a2a
-echo "已写入 /etc/nginx/.htpasswd-a2a"
-
 cp "${APP_DIR}/deploy/nginx-a2a.conf" /etc/nginx/sites-available/a2a
 ln -sf /etc/nginx/sites-available/a2a /etc/nginx/sites-enabled/a2a
 
@@ -103,12 +90,12 @@ asyncio.run(main())
 PYEOF
 
 echo
-echo "-- nginx 门禁 --"
-printf "  /health 免密      : %s\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1/health)"
-printf "  未带密码访问首页  : %s（应为 401）\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1/)"
-printf "  带密码访问首页    : %s（应为 200）\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' -u "${BASIC_USER}:${BASIC_PASS}" http://127.0.0.1/)"
-printf "  带密码问 API      : %s\n" "$(curl -s -o /dev/null -m 60 -w '%{http_code}' -u "${BASIC_USER}:${BASIC_PASS}" -X POST http://127.0.0.1/api/chat -H 'Content-Type: application/json' -d '{"message":"1+1等于多少？用工具算一下","session_id":"selftest"}')"
-printf "  公网 IP 直连      : %s\n" "$(curl -s -o /dev/null -m 10 -w '%{http_code}' -u "${BASIC_USER}:${BASIC_PASS}" "http://${PUBLIC_IP}/health")"
+echo "-- nginx --"
+SSL_BASE="https://a2a.cyronlabs.space:8443"
+SSL_RESOLVE=(--resolve a2a.cyronlabs.space:8443:127.0.0.1)
+printf "  /health           : %s\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${SSL_RESOLVE[@]}" "${SSL_BASE}/health")"
+printf "  首页              : %s（应为 200）\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${SSL_RESOLVE[@]}" "${SSL_BASE}/")"
+printf "  问 API            : %s\n" "$(curl -s -o /dev/null -m 60 -w '%{http_code}' "${SSL_RESOLVE[@]}" -X POST "${SSL_BASE}/api/chat" -H 'Content-Type: application/json' -d '{"message":"1+1等于多少？用工具算一下","session_id":"selftest"}')"
 
 echo
 echo "-- 资源占用 --"
@@ -116,4 +103,4 @@ free -m | head -2
 docker stats --no-stream --format "  {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"
 
 echo
-printf '\033[1;32m部署完成。浏览器打开： http://%s/  （用户名 %s，密码 %s）\033[0m\n' "$PUBLIC_IP" "$BASIC_USER" "$BASIC_PASS"
+printf '\033[1;32m部署完成。浏览器打开： https://a2a.cyronlabs.space:8443/  （免密）\033[0m\n'
