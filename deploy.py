@@ -18,7 +18,7 @@ from pathlib import Path
 
 import paramiko
 
-HOST = os.getenv("DEPLOY_HOST", "43.108.108.22")
+HOST = os.getenv("DEPLOY_HOST", "<演示环境地址>")
 USER = os.getenv("DEPLOY_USER", "root")
 PASS = os.getenv("DEPLOY_PASS", "")
 PORT = int(os.getenv("DEPLOY_PORT", "22"))
