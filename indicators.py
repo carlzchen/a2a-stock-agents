@@ -1,7 +1,8 @@
 """技术指标计算（纯本地计算，不联网）
 
-包含：MA、BOLL（布林带）、RSI、神奇九转（TD Sequential 结构）
+包含：MA、BOLL（布林带）、RSI、MACD、神奇九转（TD Sequential 结构）
 口径说明：
+  - MACD 用 EMA(12) - EMA(26) 得 DIF，DIF 的 EMA(9) 得 DEA，柱 = (DIF - DEA) × 2（国内软件口径）
   - BOLL 的标准差用样本标准差（ddof=1），与通达信 / 同花顺的 STD 函数一致
   - RSI 用 Wilder 平滑（与主流平台一致）
   - 神奇九转用「收盘价 vs 4 根前收盘价」的连续计数，连续 9 根为一次结构
@@ -52,6 +53,49 @@ def boll(closes: Sequence[float], n: int = 20, k: float = 2.0, ddof: int = 1) ->
             upper.append(None)
             lower.append(None)
     return {"mid": mid, "upper": upper, "lower": lower}
+
+
+def ema(values: Sequence[float], n: int) -> list[float]:
+    """指数移动平均，首值取第一个数（与通达信 EMA 一致）"""
+    out: list[float] = []
+    k = 2 / (n + 1)
+    for i, v in enumerate(values):
+        out.append(v if i == 0 else out[-1] + (v - out[-1]) * k)
+    return out
+
+
+def macd(closes: Sequence[float], fast: int = 12, slow: int = 26, signal: int = 9) -> dict[str, list[float]]:
+    """MACD：DIF、DEA 和柱"""
+    fast_line, slow_line = ema(closes, fast), ema(closes, slow)
+    dif = [a - b for a, b in zip(fast_line, slow_line)]
+    dea = ema(dif, signal)
+    return {"dif": dif, "dea": dea, "hist": [(a - b) * 2 for a, b in zip(dif, dea)]}
+
+
+def resample(rows: Sequence[dict[str, Any]], period: str) -> list[dict[str, Any]]:
+    """把日 K 合成周 K / 月 K：开取第一天、收取最后一天、高低取极值、量求和，日期记最后一个交易日"""
+    from datetime import date
+
+    out: list[dict[str, Any]] = []
+    current: tuple[int, int] | None = None
+    for row in rows:
+        if row.get("close") is None:
+            continue
+        day = date.fromisoformat(str(row["date"])[:10])
+        bucket = tuple(day.isocalendar()[:2]) if period == "week" else (day.year, day.month)
+        open_, high, low = row.get("open") or row["close"], row.get("high") or row["close"], row.get("low") or row["close"]
+        if bucket != current:
+            current = bucket  # type: ignore[assignment]
+            out.append({"date": str(row["date"])[:10], "open": open_, "high": high, "low": low,
+                        "close": row["close"], "volume": row.get("volume") or 0})
+            continue
+        bar = out[-1]
+        bar["date"] = str(row["date"])[:10]
+        bar["high"] = max(bar["high"], high)
+        bar["low"] = min(bar["low"], low)
+        bar["close"] = row["close"]
+        bar["volume"] += row.get("volume") or 0
+    return out
 
 
 def rsi(closes: Sequence[float], n: int = 14) -> list[Number]:
@@ -117,7 +161,7 @@ DEFAULT_PARAMS: dict[str, Any] = {
 
 def analyze(
     rows: Sequence[dict[str, Any]],
-    indicators: Iterable[str] = ("boll", "ma", "rsi", "td"),
+    indicators: Iterable[str] = ("boll", "ma", "rsi", "td", "macd"),
     params: dict[str, Any] | None = None,
     with_series: bool = False,
 ) -> dict[str, Any]:
@@ -250,6 +294,32 @@ def analyze(
         elif tail["direction"] and tail["count"] >= 7:
             signals.append(f"神奇九转{'买入' if tail['direction'] == 'buy' else '卖出'}结构进行中（第 {tail['count']} 根）")
 
+    # ---- MACD ----
+    if "macd" in wanted:
+        lines = macd(closes)
+        dif, dea, hist = lines["dif"][-1], lines["dea"][-1], lines["hist"][-1]
+        cross = None
+        for back in range(1, min(4, len(closes))):  # 最近 3 根内有没有发生交叉
+            prev = lines["hist"][-back - 1]
+            cur = lines["hist"][-back]
+            if prev <= 0 < cur:
+                cross = "金叉"
+                break
+            if prev >= 0 > cur:
+                cross = "死叉"
+                break
+        result["macd"] = {
+            "dif": round(dif, 4),
+            "dea": round(dea, 4),
+            "hist": round(hist, 4),
+            "cross": cross,
+            "above_zero": dif > 0,
+        }
+        if cross:
+            signals.append(f"MACD 近 3 根出现{cross}（DIF {'上穿' if cross == '金叉' else '下穿'} DEA）")
+        else:
+            signals.append(f"MACD 柱为{'正' if hist > 0 else '负'}，DIF 在零轴{'上方' if dif > 0 else '下方'}")
+
     if with_series:
         result["series"] = build_series(valid_rows, closes, cfg, wanted)
 
@@ -285,12 +355,15 @@ def build_series(
         out["rsi_n"] = int(cfg["rsi_n"])
     if "td" in wanted or "九转" in wanted:
         out["td"] = td_sequential(closes)
+    if "macd" in wanted:
+        lines = macd(closes)
+        out["macd"] = {key: clean(lines[key]) for key in ("dif", "dea", "hist")}
     return out
 
 
 def analyze_many(
     stocks: Sequence[dict[str, Any]],
-    indicators: Iterable[str] = ("boll", "ma", "rsi", "td"),
+    indicators: Iterable[str] = ("boll", "ma", "rsi", "td", "macd"),
     params: dict[str, Any] | None = None,
     with_series: bool = False,
 ) -> list[dict[str, Any]]:

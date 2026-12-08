@@ -188,7 +188,7 @@ async def skill_calc_indicators(params: dict[str, Any], _message: Message) -> Sk
     stocks = _normalize_stocks(params)
     if not stocks:
         return SkillResult.from_data("error", {"error": "缺少 K 线数据：请传 stocks 或 series"})
-    indicators = params.get("indicators") or ["boll", "ma", "rsi", "td"]
+    indicators = params.get("indicators") or ["boll", "ma", "rsi", "td", "macd"]
     tweaks = params.get("params") or {}
     with_series = bool(params.get("with_series"))
 
@@ -227,6 +227,7 @@ async def skill_list_indicators(_params: dict[str, Any], _message: Message) -> S
         "ma": "简单移动平均，默认周期 [5,10,20,60]",
         "rsi": "相对强弱指标，Wilder 平滑，默认 rsi_n=14",
         "td": "神奇九转（TD Sequential 结构），收盘价与 4 根前比较，连续 9 根成结构",
+        "macd": "MACD(12,26,9)，柱 = (DIF - DEA) × 2",
     }
     return SkillResult.from_data("indicator_list", {"indicators": info, "defaults": DEFAULT_PARAMS},
                                  text="\n".join(f"- {k}: {v}" for k, v in info.items()))

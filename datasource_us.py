@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 from datetime import datetime
 from typing import Any
 
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 import yfinance as yf
 
-from cache import get_cache
+from cache import get_cache, kline_ttl
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +35,7 @@ UA = (
 
 QUOTE_TTL = 60
 INFO_TTL = 24 * 3600
-KLINE_TTL = None  # 走全局 3 天缓存
+# K 线的 TTL 看交易时段：盘中 2 分钟，休市缓存到下次开盘（最长 3 天），见 cache.kline_ttl
 
 MAG7 = ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA"]
 
@@ -115,50 +118,49 @@ class UsMarketData:
         return [results[sym] for sym in wanted if sym in results]
 
     def _quotes_yahoo(self, symbols: list[str]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
-        try:
-            bundle = yf.Tickers(" ".join(symbols))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("初始化 yfinance 失败：%s", exc)
-            return out
+        # fast_info 每只要一次网络请求，串行取 7 只要 5 秒，所以并发取
+        with ThreadPoolExecutor(max_workers=min(8, len(symbols) or 1)) as pool:
+            items = list(pool.map(self._quote_yahoo_one, symbols))
+        return {item["symbol"]: item for item in items if item}
 
-        for sym in symbols:
-            try:
-                ticker = bundle.tickers.get(sym) or yf.Ticker(sym)
-                fi = ticker.fast_info
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("取 %s 快照失败：%s", sym, exc)
-                continue
+    @staticmethod
+    def _quote_yahoo_one(sym: str) -> dict[str, Any] | None:
+        try:
+            fi = yf.Ticker(sym).fast_info
             price = _num(_fi_get(fi, "lastPrice"))
-            prev_close = _num(_fi_get(fi, "previousClose"))
-            if price is None and prev_close is None:
-                continue
-            change = (price - prev_close) if (price is not None and prev_close) else None
-            pct = (change / prev_close * 100) if (change is not None and prev_close) else None
-            out[sym] = {
-                "symbol": sym,
-                "code": sym,
-                "name": sym,
-                "price": price,
-                "prev_close": prev_close,
-                "open": _num(_fi_get(fi, "open")),
-                "high": _num(_fi_get(fi, "dayHigh")),
-                "low": _num(_fi_get(fi, "dayLow")),
-                "change": change,
-                "change_pct": round(pct, 2) if pct is not None else None,
-                "volume": _num(_fi_get(fi, "lastVolume")),
-                "turnover_rate": None,
-                "volume_ratio": None,
-                "market_cap": _num(_fi_get(fi, "marketCap")),
-                "currency": _fi_get(fi, "currency"),
-                "fifty_day_avg": _num(_fi_get(fi, "fiftyDayAverage")),
-                "two_hundred_day_avg": _num(_fi_get(fi, "twoHundredDayAverage")),
-                "year_high": _num(_fi_get(fi, "yearHigh")),
-                "year_low": _num(_fi_get(fi, "yearLow")),
-                "updated_at": None,
-                "source": "yahoo",
-            }
-        return out
+            # previousClose 会混进盘后价（实测 NVDA 给出的"昨收"比真实昨收高 1%），
+            # regularMarketPreviousClose 才是上一个交易日的正式收盘价
+            prev_close = _num(_fi_get(fi, "regularMarketPreviousClose")) or _num(_fi_get(fi, "previousClose"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("取 %s 快照失败：%s", sym, exc)
+            return None
+        if price is None and prev_close is None:
+            return None
+        change = (price - prev_close) if (price is not None and prev_close) else None
+        pct = (change / prev_close * 100) if (change is not None and prev_close) else None
+        return {
+            "symbol": sym,
+            "code": sym,
+            "name": sym,
+            "price": price,
+            "prev_close": prev_close,
+            "open": _num(_fi_get(fi, "open")),
+            "high": _num(_fi_get(fi, "dayHigh")),
+            "low": _num(_fi_get(fi, "dayLow")),
+            "change": change,
+            "change_pct": round(pct, 2) if pct is not None else None,
+            "volume": _num(_fi_get(fi, "lastVolume")),
+            "turnover_rate": None,
+            "volume_ratio": None,
+            "market_cap": _num(_fi_get(fi, "marketCap")),
+            "currency": _fi_get(fi, "currency"),
+            "fifty_day_avg": _num(_fi_get(fi, "fiftyDayAverage")),
+            "two_hundred_day_avg": _num(_fi_get(fi, "twoHundredDayAverage")),
+            "year_high": _num(_fi_get(fi, "yearHigh")),
+            "year_low": _num(_fi_get(fi, "yearLow")),
+            "updated_at": None,
+            "source": "yahoo",
+        }
 
     def _stooq_rows(self, symbol: str) -> list[dict[str, Any]]:
         """Stooq 日线 CSV。部分机房 IP 会被跳到落地页，这里校验内容确实是 CSV"""
@@ -269,6 +271,62 @@ class UsMarketData:
         return out
 
     # ================================================================== #
+    # 名称 -> 代码（腾讯搜索，支持中文名 / 拼音首字母 / 代码）
+    # ================================================================== #
+    def resolve(self, keyword: str, limit: int = 8) -> list[dict[str, Any]]:
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return []
+        cache = get_cache()
+        key = cache.make_key("us", "resolve2", keyword.lower())
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            resp = self.session.get(
+                "https://smartbox.gtimg.cn/s3/",
+                params={"q": keyword, "t": "all"},
+                headers={"Referer": "https://gu.qq.com/"},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+            inner = resp.text.split('"')[1] if '"' in resp.text else ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("美股搜索失败：%s", exc)
+            return []
+
+        out: list[dict[str, Any]] = []
+        for group in inner.split("^"):
+            parts = group.split("~")
+            if len(parts) < 3 or parts[0] not in ("us", "hk"):
+                continue
+            kind = parts[4] if len(parts) > 4 else ""
+            if parts[0] == "us":
+                # 腾讯口径是 nvda.oq / tsm.n，Yahoo 只要点号前面那段；指数（ZS）Yahoo 另有写法，这里不收
+                if kind == "ZS":
+                    continue
+                market, symbol = "us", parts[1].split(".")[0].upper()
+            else:
+                # 港股只收正股和 ETF；8 开头是人民币柜台，和港币柜台是同一家公司
+                if kind not in ("GP", "ETF") or not parts[1].isdigit() or parts[1].startswith("8"):
+                    continue
+                market, symbol = "hk", f"{int(parts[1]):04d}.HK"
+            name = parts[2]
+            if "\\u" in name:
+                try:
+                    name = json.loads(f'"{name}"')
+                except Exception:  # noqa: BLE001
+                    pass
+            if not symbol or any(m["symbol"] == symbol for m in out):
+                continue
+            out.append({"market": market, "symbol": symbol, "code": symbol, "name": name, "kind": kind})
+            if len(out) >= limit:
+                break
+        cache.set(key, out, ttl=INFO_TTL)
+        return out
+
+    # ================================================================== #
     # 基本面（forward PE 只有 Yahoo 有）
     # ================================================================== #
     def get_fundamentals(self, symbols: list[str]) -> list[dict[str, Any]]:
@@ -353,7 +411,9 @@ class UsMarketData:
                 if not payload.get("rows"):
                     continue
                 series[sym] = payload
-                cache.set(cache.make_key("us", "kline", sym, days), payload, ttl=KLINE_TTL)
+                # 港股（0700.HK / ^HSI）也走这里，但交易时段跟美股不一样
+                hours = "hk" if sym.endswith(".HK") or sym == "^HSI" else "us"
+                cache.set(cache.make_key("us", "kline", sym, days), payload, ttl=kline_ttl(hours))
             if part:
                 self.last_kline_source = source
             missing = [s for s in missing if s not in series]
@@ -361,7 +421,7 @@ class UsMarketData:
         return {"days": days, "series": series, "source": self.last_kline_source}
 
     def _kline_yahoo(self, symbols: list[str], days: int) -> dict[str, Any]:
-        period = "1y" if days <= 240 else "2y"
+        period = "1y" if days <= 240 else "2y" if days <= 480 else "5y" if days <= 1200 else "10y"
         df = yf.download(
             symbols,
             period=period,

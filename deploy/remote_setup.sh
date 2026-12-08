@@ -95,7 +95,7 @@ SSL_BASE="https://a2a.cyronlabs.space:8443"
 SSL_RESOLVE=(--resolve a2a.cyronlabs.space:8443:127.0.0.1)
 printf "  /health           : %s\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${SSL_RESOLVE[@]}" "${SSL_BASE}/health")"
 printf "  首页              : %s（应为 200）\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${SSL_RESOLVE[@]}" "${SSL_BASE}/")"
-printf "  问 API            : %s\n" "$(curl -s -o /dev/null -m 60 -w '%{http_code}' "${SSL_RESOLVE[@]}" -X POST "${SSL_BASE}/api/chat" -H 'Content-Type: application/json' -d '{"message":"1+1等于多少？用工具算一下","session_id":"selftest"}')"
+printf "  未登录调接口      : %s（应为 401，接口现在要先登录）\n" "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${SSL_RESOLVE[@]}" "${SSL_BASE}/api/indexes")"
 
 echo
 echo "-- 资源占用 --"
@@ -103,4 +103,4 @@ free -m | head -2
 docker stats --no-stream --format "  {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"
 
 echo
-printf '\033[1;32m部署完成。浏览器打开： https://a2a.cyronlabs.space:8443/  （免密）\033[0m\n'
+printf '\033[1;32m部署完成。浏览器打开： https://a2a.cyronlabs.space:8443/  （账号用 manage_users.py 管理）\033[0m\n'

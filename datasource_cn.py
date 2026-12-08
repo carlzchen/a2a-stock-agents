@@ -20,7 +20,7 @@ from typing import Any
 
 import requests
 
-from cache import get_cache
+from cache import get_cache, kline_ttl
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 QUOTE_TTL = 60  # 行情快照只缓存 60 秒，避免拿到过期价格
-KLINE_TTL = None  # K 线用全局 3 天缓存
+# K 线的 TTL 看交易时段：盘中 2 分钟，休市缓存到下次开盘（最长 3 天），见 cache.kline_ttl
 
 
 def _session() -> requests.Session:
@@ -67,9 +67,9 @@ def normalize_code(raw: str) -> str | None:
     if text[:2] in ("sh", "sz", "bj") and text[2:].isdigit():
         return text
     if text.isdigit() and len(text) == 6:
-        if text[0] == "6" or text[0] == "9":
+        if text[0] in ("6", "9", "5"):   # 5 开头是沪市 ETF
             return f"sh{text}"
-        if text[0] in ("0", "2", "3"):
+        if text[0] in ("0", "2", "3", "1"):   # 1 开头是深市 ETF
             return f"sz{text}"
         if text[0] in ("4", "8"):
             return f"bj{text}"
@@ -341,7 +341,7 @@ class CnMarketData:
                     "rows": rows,
                     "source": source,
                 }
-                cache.set(key, payload, ttl=KLINE_TTL)
+                cache.set(key, payload, ttl=kline_ttl("cn"))
                 return payload
 
         raise RuntimeError(f"所有 A 股 K 线数据源均不可用：{last_error}")
@@ -446,7 +446,7 @@ class CnMarketData:
             try:
                 quote = self.get_quotes([direct])
                 if quote:
-                    return [{"symbol": direct, "code": quote[0]["code"], "name": quote[0]["name"]}]
+                    return [{"symbol": direct, "code": quote[0]["code"], "name": quote[0]["name"], "kind": ""}]
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -468,7 +468,9 @@ class CnMarketData:
                 market, code, name = parts[0], parts[1], parts[2]
                 if market not in ("sh", "sz", "bj"):
                     continue
-                out.append({"symbol": f"{market}{code}", "code": code, "name": _unescape(name)})
+                # kind：GP-A 股票 / ZS 指数 / ETF …，页面上用来打标签
+                kind = parts[4] if len(parts) > 4 else ""
+                out.append({"symbol": f"{market}{code}", "code": code, "name": _unescape(name), "kind": kind})
                 if len(out) >= limit:
                     break
             return out

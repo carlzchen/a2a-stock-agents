@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>登录 · Cyron Terminal</title>
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Cyron" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg?v=__V__" />
+  <link rel="apple-touch-icon" href="/static/icon-180.png?v=__V__" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = JSON.parse(localStorage.getItem('a2a.theme')); } catch (e) {}
+      var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v=__V__" />
+</head>
+<body style="overflow:auto">
+  <main class="login-page">
+    <form class="login-card" id="login-form" autocomplete="on">
+      <div class="login-brand">
+        <img src="/static/icon.svg?v=__V__" alt="" width="36" height="36" style="border-radius:8px" />
+        <span>Cyron<span class="brand-thin"> Terminal</span></span>
+      </div>
+      <div class="muted" style="margin:-10px 0 4px">智能行情终端</div>
+      <label>账号
+        <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+      </label>
+      <label>密码
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+      </label>
+      <div class="login-error" id="login-error" role="alert"></div>
+      <button class="btn primary" type="submit" id="login-btn">登录</button>
+    </form>
+  </main>
+  <script>
+    document.getElementById('login-form').addEventListener('submit', async function (event) {
+      event.preventDefault();
+      var button = document.getElementById('login-btn');
+      var error = document.getElementById('login-error');
+      error.textContent = '';
+      button.disabled = true;
+      try {
+        var res = await fetch(window.location.origin + '/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: document.getElementById('username').value,
+            password: document.getElementById('password').value,
+          }),
+        });
+        if (res.ok) { window.location.reload(); return; }
+        var data = await res.json().catch(function () { return {}; });
+        error.textContent = data.detail || '登录失败，请再试一次';
+      } catch (e) {
+        error.textContent = '网络不通，请稍后再试';
+      }
+      button.disabled = false;
+    });
+  </script>
+</body>
+</html>
