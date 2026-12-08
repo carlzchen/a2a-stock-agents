@@ -2,7 +2,7 @@
 
 技能：
   calc_indicators  对传入的日 K 数据计算 BOLL / MA / RSI / 神奇九转，并给出筛选结论
-  calculate        算术表达式计算（安全求值，仅支持四则运算）
+  calculate        算术表达式计算（基于 AST 的安全求值，仅允许算术运算符）
   list_indicators  列出支持的指标与参数
 
 这个服务不碰网络，只吃 Service A / B 给的 K 线数据，是标准的"计算型智能体"。
